@@ -6,9 +6,9 @@ require (
 	github.com/cloudwego/eino v0.9.21
 	github.com/milvus-io/milvus-sdk-go/v2 v2.4.2
 	github.com/oagentkit/textx v0.14.1
-	github.com/oekit/concurrency v0.44.0
+	github.com/oekit/concurrency v0.44.1
 	github.com/oekit/logx v0.15.0
-	github.com/oekit/pkg v0.73.0
+	github.com/oekit/pkg v0.75.0
 	gopkg.in/yaml.v3 v3.0.1
 )
 
