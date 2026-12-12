@@ -93,7 +93,7 @@ func buildAsTool(svc KnowledgeService) (tool.BaseTool, error) {
 			var b strings.Builder
 			for _, c := range chunks {
 				content := c.Content
-				content = textutil.TruncNote(content, toolSnippetRunes, "截断")
+				content = textutil.TruncWithNote(content, toolSnippetRunes, "截断")
 				heading := c.Metadata["heading"]
 				file := c.Metadata["file"]
 				if heading != "" {
