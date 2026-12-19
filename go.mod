@@ -8,7 +8,7 @@ require (
 	github.com/oagentkit/textx v0.16.0
 	github.com/oekit/concurrency v0.51.0
 	github.com/oekit/logx v0.15.1
-	github.com/oekit/pkg v0.83.0
+	github.com/oekit/pkg v0.84.0
 	gopkg.in/yaml.v3 v3.0.1
 )
 
