@@ -22,9 +22,9 @@ type fakeIndex struct {
 	params map[string]string
 }
 
-func (f fakeIndex) Name() string                 { return f.name }
-func (f fakeIndex) IndexType() index.IndexType   { return f.typ }
-func (f fakeIndex) Params() map[string]string    { return f.params }
+func (f fakeIndex) Name() string               { return f.name }
+func (f fakeIndex) IndexType() index.IndexType { return f.typ }
+func (f fakeIndex) Params() map[string]string  { return f.params }
 
 // fakeVerifyClient 实现 verifyExistingCollection 用到的面：
 // DescribeCollection（形状）、GetLoadState（加载态，返回 Loaded 免补加载）
