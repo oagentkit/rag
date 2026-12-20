@@ -2,6 +2,302 @@
 
 > 本文件由 `matrix-tools/scripts/gen_changelogs.py` 从 git 历史生成，按 tag 切段、取每段内的 conventional commit 渲染。
 
+## [v0.13.4] — 2026-12-20
+
+### 修复(chunking)：单块 ≤ maxChunkRunes 不变量在任何形态下成立（#85）
+
+围栏行豁免单行守卫 + 追加后再判阈值，让 chunker 可产出远超声明上限的
+块：实测 "```+70000 字符" 单块 70003 字节，越过 Milvus VarChar 65535
+上限，IndexQuiet 单次 Upsert 携带整文件全部块被服务端整单拒绝。
+- 围栏行纳入超长守卫：超长围栏行走 handleOverlongFenceLine——开/闭
+  状态机按整行翻转一次（配对不破坏），行内容走 handleOverlongLine
+  同一 SplitRunes 保序硬切入口，每块确定性 ≤ maxChunkRunes
+- 追加前先判硬上限投影（overHardCap）：正文行/代码块行/短围栏行三处
+  追加点统一前置；投影计入 join 换行（curLen 只累计行内 rune，逐行
+  代码块此前实测冲到 4799 rune）
+- 硬上限边界收块语义与超长行硬切对齐（flushBeforeHardSplit）：纯携带
+  尾丢弃（rag#41 幻影守卫同型），不带 overlap
+- indexRows content 独立字节兜底守卫：正确性不再外包给 chunker 不变量
+  （rag#43 已给 id/heading/file 加守卫，content 补齐——超限告警后按
+  字节边界截断，不劈多字节字符）
+
+### 修复(local)：分词器覆盖全部非 ASCII 字母，谚文/假名等不再静默丢失（#84）
+
+tokenize 的 default 分支对非 ASCII 非 Han 字母（谚文/假名/西里尔/希腊/全角
+字母等）既不成词也不成对，整类语言文档索引成零词元块、本语言查询恒空，
+无错误无告警。
+- CJK 二元组分支从 unicode.Is(unicode.Han) 扩到 r>=128 && unicode.IsLetter：
+  任何非 ASCII 字母与后邻非 ASCII 字母成对，末字补单字；查询与文档共用
+  同一分词器，切分两侧一致，重叠即召回
+- 包文档与函数注释同步更名「非 ASCII 字母二元组」，写明大小写不折的取舍
+- tokenize_test.go 更新原先锁死缺陷语义的假名/谚文/全角字母用例
+- 新增 tokenize_nonascii_test.go：分词单测（谚文/假名/西里尔/希腊/跨脚本
+  相邻/emoji 边界反证）+ Local 端到端检索（纯假名/纯谚文文档可召回、跨语言
+  查询不误召）
+
+### 修复(hybrid)：聚合裁决区分 panic 与普通错误——幸存路合法空命中返回空而非回错、双路全败才回错（#76）
+
+- f92a0d6
+
+### 修复(local)：carryOverlap 取尾改对 TrimSpace 后母块文本+flush 兜底比对 TrimSpace——空行紧贴标题+裸标题收尾不再产出幻影块（#75）
+
+- 2e6764d
+
+### 修复(chunker,milvus)：幻影块守卫跨空行/EOF 存活 + 文件身份键全链路统一（rag#60 rag#59）
+
+rag#60：appendLine 此前对空行也无条件翻回 curIsCarry——长度切块边界与下一
+边界之间隔着空行（markdown 段落常态）或 EOF 尾换行时，纯携带尾被再旋成
+母块末尾 100 rune 的逐字幻影块（rag#41 的残余洞）。现在空行不算新内容，
+状态跨过它存活；flush 另按 carryTail 内容比对兜底，纯尾不再落块。
+rag#59：milvusFileStored 的截断+散列形态此前只有 indexRows 落库在用，
+DeleteFile 表达式、milvusFilterExpr 过滤值、Local 侧 chunkID 全部仍按
+原始路径派生——超 512 字节路径删除静默 no-op（stale 行每次重索引累积）、
+过滤恒空、双路 ID 分裂让 FuseRRF 跨路共识失效。现在删除/过滤/Local ID
+一律经 milvusFileStored 归一到同一身份键（限内路径恒等，形态不变），
+删除表达式保留 raw 形态双删兜底迁移期。
+测试：TestChunkMarkdownNoPhantomCarryTailBlankLine /
+TestChunkMarkdownNoPhantomCarryTailEOFNewline /
+TestMilvusDeleteFileMatchesStoredForm / TestMilvusFilterExprFileIdentity /
+TestCrossLaneChunkIDAgreeOnStoredIdentity（全部先红后绿）。
+
+### 修复(rag)：FuseRRF 稳定键/幻影块/embedding 批上限/Milvus VarChar 全字段守卫（#40-#43）
+
+#40 FuseRRF 以 Content 当 key——同内容跨文件塌缩 + 同路自增强：
+根因：Local 后端 chunk ID 恒空，FuseRRF 退化为按内容做融合 key——两份内容
+相同但来源不同的 chunk（许可证头/告警模板）在 key 上塌缩，best 只保留一个
+代表副本，另一文件的 chunk 无信号消失；同路两个副本还各占一个 rank 给同一
+key 双重计分，自增强挤占 topK。
+修法：chunk 标识单源 chunkID(file, seq)=file#chunk_N——Local 索引赋 ID、
+Milvus 检索回传主键到 Chunk.ID（search output 增加 id 列），双路统一格式；
+FuseRRF 融合 key 改为 ID → file+内容 → 内容三级回退，去重语义=同源去重
+（同文件同内容归并，跨文件同内容各自保留）；同一 list 内同 key 只计首个
+名次，禁止同路自增强。
+#41 carryOverlap 把纯重叠尾巴旋成独立「幻影块」：
+根因：长度切块边界（curLen≥chunkTargetRunes）carryOverlap 后 cur 仅含
+100-rune 携带尾；下一行是标题时 carryOverlap 对纯尾巴取 overlapTail 返回
+""，flush 把尾巴独立成块——内容=母块末尾逐字副本、顶着上一节标题，双路
+索引同时被逐字重复块污染（每个边界多付一次 embedding，检索面母块+幻影块
+双占 topK）；同根因副产物：代码块强制 flush 后闭合围栏落在空 cur，旋出
+content 仅为 "```" 的垃圾块。
+修法：mdChunker 新增 curIsCarry 状态（cur 仅含携带尾且未追加新内容），
+标题/超长行边界遇纯携带尾直接丢弃——母块已逐字持有该文本，纯重叠独立块
+严格劣于丢弃；闭合围栏落在空 cur 不再收留。
+#42 embedder batchSize=16 超过 DashScope text-embedding-v3 单批上限 10：
+根因：默认 batchSize=16 高于本实现注释点名的 DashScope（百炼）
+compatible-mode text-embedding-v3/v4 单批上限 10——端点不代调用方拆分，
+超限直接 4xx，输入 >10 条时第二批起全部报错，配百炼 v3 开箱即挂。
+修法：默认批大小降为 10（defaultEmbedBatchSize，对齐最受限主打端点）；
+新增 WithBatchSize 选项供接入上限更高的提供商（OpenAI 2048 / DashScope
+v1-v2 25）调大以减少请求轮次，n<=0 视为未设置。
+#43 Milvus VarChar 上限守卫只护 content：
+根因：schema 中 heading/file/主键 id 均为 VarChar（Milvus 按字节计长），
+写入侧守卫只有 chunker 的 maxChunkRunes（只护 content）——CJK 标题 ≥171
+字（513 字节）或深路径 file 超 512 字节时整文件 Upsert 失败，错误埋在
+Milvus 服务端报错深处，该文件从语义路消失。
+修法：字段上限单源化（milvusIDMaxLen/ContentMaxLen/FileMaxLen/
+HeadingMaxLen，schema 与守卫共用）；indexRows 对全部标量字段做字节守卫：
+heading 按 rune 边界截断（内容全文保留在 content 字段）；file 截断+全路径
+sha256 短散列后缀（朴素截断会让共享长前缀的深路径文件主键碰撞、Upsert
+互相覆盖=静默丢数据）；主键 id 超限 fail-fast 报错并注明字段与上限——
+主键不可截断，截断=跨文件碰撞。
+
+- 构建：依赖地板对齐——pkg → v0.61.4
+- 构建：依赖地板对齐——pkg → v0.61.3
+- 构建：解决 go.sum 冲突（rebase 时同 module 两版本取高者）
+- 构建：解决 go.mod 地板冲突（rebase 时同 module 两行版本取高者）
+- 构建：依赖地板对齐——pkg → v0.61.2
+- 构建：依赖地板对齐——pkg v0.60.0 → v0.61.1
+
+- 杂务(deps)：去掉 milvus 兼容回退，迁移到官方 client/v2 SDK 并升级三方依赖
+
+- 去掉 milvus-proto 回退 hold，强制升级 milvus-proto v2.6.28
+- 旧 milvus-sdk-go/v2 与 proto 2.6.28 不兼容，迁移到官方新 SDK github.com/milvus-io/milvus/client/v2 v2.6.5
+- Store 客户端抽象为接口，测试 fake 同步更新
+- dependency_surface_test 判据前缀改到新 SDK 路径
+- 其余三方依赖升级到最新
+
+- 杂务(deps)：三方依赖全量升级到最新（2026-12-20）
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/pkg v0.84.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/pkg` | `v0.83.0` | `v0.84.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.51.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/concurrency` | `v0.49.0` | `v0.51.0` |
+| `github.com/oekit/pkg` | `v0.79.0` | `v0.83.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.51.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/concurrency` | `v0.48.0` | `v0.51.0` |
+| `github.com/oekit/pkg` | `v0.79.0` | `v0.82.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/pkg v0.46.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/pkg` | `v0.45.0` | `v0.46.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG 条目（版本段由下次发版的 `prewrite` 生成）。
+
+- 杂务(modernize)：sort.* → slices.*/min-max 内建——吃 Go 1.21+ 标准库，零行为变化
+- 杂务(deps)：依赖地板追到最新——github.com/oagentkit/textx v0.10.7
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oagentkit/textx` | `v0.10.6` | `v0.10.7` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG 条目（版本段由下次发版的 `prewrite` 生成）。
+
+- 杂务(deps)：依赖地板追到最新——github.com/oagentkit/textx v0.10.6
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oagentkit/textx` | `v0.10.5` | `v0.10.6` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG 条目（版本段由下次发版的 `prewrite` 生成）。
+
+- 杂务(deps)：依赖地板追到最新——基座 v0.38.0/v0.29.0/v0.8.11 + 矩阵 tier0 新 tag（按本仓依赖取齐）
+
+发版时刻地板时效门禁要求追平。
+兼容性实测：go build / go vet / go test -race -count=1 ./... 全绿，go mod tidy -diff 无漂移。
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/logx v0.8.10
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/logx` | `v0.8.9` | `v0.8.10` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG 条目（版本段由下次发版的 `prewrite` 生成）。
+
+- 杂务(deps)：依赖地板追到最新——concurrency v0.28.4 / logx v0.8.9（按本仓依赖取齐）
+
+oekit 基座 v0.28.4 / v0.8.9 落地，发版时刻地板时效门禁要求追平（matrix-tools#188 发版链）。
+兼容性实测：go build / go vet / go test -race -count=1 ./... 全绿，go mod tidy -diff 无漂移。
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/pkg v0.37.4
+
+pkg v0.37.4（httpjson NormalizeBaseURL scheme 大小写归一 #239 + refresh_versions）落地，地板同步追平（matrix-tools#188 发版链）。
+兼容性实测：go build / go vet / go test -race -count=1 ./... 全绿，go mod tidy -diff 无漂移。
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/logx v0.8.6
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/logx` | `v0.8.5` | `v0.8.6` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG 条目（版本段由下次发版的 `prewrite` 生成）。
+
+- 杂务(build)：补统一 Makefile——本地 ci 门禁与共享 CI 同口径（agentkit#138）
+- 杂务(logging)：logger 组件名对齐矩阵规则 oagentkit-<module>（agentkit#139）
+
+ragLog 组件名 "agentkit-rag" → "oagentkit-rag"，对齐 modules.json
+loggingRule 要求的 logx.Delegating("oagentkit-<module>") 命名。
+行为可见变更：日志 component 属性值由 agentkit-rag 变为 oagentkit-rag。
+按组件名做日志过滤/路由的下游（采集规则、告警匹配等）需同步改为新名，
+否则旧名规则不再命中。
+Refs oagentkit/agentkit#139
+
+- 杂务(deps)：依赖地板追到最新——github.com/oagentkit/textx v0.10.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oagentkit/textx` | `v0.9.0` | `v0.10.0` |
+| `github.com/oekit/concurrency` | `v0.25.1` | `v0.27.0` |
+| `github.com/oekit/logx` | `v0.8.3` | `v0.8.4` |
+| `github.com/oekit/pkg` | `v0.34.1` | `v0.36.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG 条目（版本段由下次发版的 `prewrite` 生成）。
+
+- 杂务(deps)：依赖地板追到最新——github.com/oagentkit/textx v0.8.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oagentkit/textx` | `v0.7.2` | `v0.8.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG 条目（版本段由下次发版的 `prewrite` 生成）。
+
+
+- CI：go-version 同步为 1.27（milvus/pkg 传递引入 k8s.io/apimachinery v0.38.0 要求 go >= 1.27.0）
+
+- 格式：gofmt milvus_verify_test.go
+- 格式：gofmt local_test.go——lint 门禁红
+- 格式：gofmt tokenize_test.go——lint 门禁红
+
 ## [v0.13.3] — 2026-12-12
 
 ### 重构(rag)：跟随 textx#131 改名——textutil.TruncNote → TruncWithNote（textx v0.16.0 起 SA1019）
