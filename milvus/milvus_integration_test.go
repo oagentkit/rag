@@ -7,7 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/milvus-io/milvus-sdk-go/v2/entity"
+	"github.com/milvus-io/milvus/client/v2/entity"
+	"github.com/milvus-io/milvus/client/v2/milvusclient"
 
 	"github.com/oagentkit/rag"
 )
@@ -57,7 +58,7 @@ func TestMilvusIntegration(t *testing.T) {
 		t.Fatalf("建连/建表失败: %v", err)
 	}
 	defer func() {
-		_ = store.client.DropCollection(ctx, collection)
+		_ = store.client.DropCollection(ctx, milvusclient.NewDropCollectionOption(collection))
 		_ = store.Close(context.Background())
 	}()
 

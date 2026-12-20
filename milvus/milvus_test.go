@@ -8,11 +8,13 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"github.com/milvus-io/milvus-sdk-go/v2/client"
-	"github.com/milvus-io/milvus-sdk-go/v2/entity"
+	"github.com/milvus-io/milvus/client/v2/column"
+	"github.com/milvus-io/milvus/client/v2/milvusclient"
 
 	"github.com/oagentkit/rag"
 	"github.com/oekit/pkg/errors"
+
+	"google.golang.org/grpc"
 )
 
 // mockEmbedder 测试用 embedding 实现：返回固定维度的伪向量。
@@ -113,13 +115,13 @@ func TestNewStoreNilEmbedder(t *testing.T) {
 // 融合按 ID 跨路归并双路共识——此前 Milvus 路命中 chunk ID 恒空，只能靠内容
 // 回退 key，与 Local 路（file#chunk_N）对不上号，跨路共识加权失效。
 func TestMilvusHitChunksCarriesID(t *testing.T) {
-	res := client.SearchResult{
+	res := milvusclient.ResultSet{
 		ResultCount: 2,
-		Fields: []entity.Column{
-			entity.NewColumnVarChar(milvusIDField, []string{"a.md#chunk_0", "a.md#chunk_1"}),
-			entity.NewColumnVarChar(milvusContentField, []string{"内容零", "内容一"}),
-			entity.NewColumnVarChar(milvusFileField, []string{"a.md", "a.md"}),
-			entity.NewColumnVarChar(milvusHeadingField, []string{"标题", "标题"}),
+		Fields: milvusclient.DataSet{
+			column.NewColumnVarChar(milvusIDField, []string{"a.md#chunk_0", "a.md#chunk_1"}),
+			column.NewColumnVarChar(milvusContentField, []string{"内容零", "内容一"}),
+			column.NewColumnVarChar(milvusFileField, []string{"a.md", "a.md"}),
+			column.NewColumnVarChar(milvusHeadingField, []string{"标题", "标题"}),
 		},
 		Scores: []float32{0.9, 0.8},
 	}
@@ -258,13 +260,13 @@ func TestMilvusRowIDGuard(t *testing.T) {
 // fakeDeleteClient 捕获 Delete 表达式的假客户端（DeleteFile 表达式构造的
 // 行为面测试——表达式拼错在真实 Milvus 上是静默 no-op，从错误码感知不到）。
 type fakeDeleteClient struct {
-	client.Client
+	*milvusclient.Client
 	exprs []string
 }
 
-func (f *fakeDeleteClient) Delete(_ context.Context, _ string, _ string, expr string) error {
-	f.exprs = append(f.exprs, expr)
-	return nil
+func (f *fakeDeleteClient) Delete(_ context.Context, opt milvusclient.DeleteOption, _ ...grpc.CallOption) (milvusclient.DeleteResult, error) {
+	f.exprs = append(f.exprs, opt.Request().GetExpr())
+	return milvusclient.DeleteResult{}, nil
 }
 
 func newCaptureStore(fc *fakeDeleteClient) *Store {
@@ -354,32 +356,32 @@ func TestIndexRowsIDsUseSharedIdentity(t *testing.T) {
 }
 
 // fakeRowIterator 对账游标桩（oagentkit/rag#137）：按批次吐 ResultSet，
-// 耗尽返回 io.EOF（与 client.QueryIterator 契约一致）。
+// 耗尽返回 io.EOF（与 milvusclient.QueryIterator 契约一致）。
 type fakeRowIterator struct {
-	batches []client.ResultSet
+	batches []milvusclient.ResultSet
 	err     error
 	i       int
 }
 
-func (f *fakeRowIterator) Next(_ context.Context) (client.ResultSet, error) {
+func (f *fakeRowIterator) Next(_ context.Context) (milvusclient.ResultSet, error) {
 	if f.err != nil {
-		return nil, f.err
+		return milvusclient.ResultSet{}, f.err
 	}
 	if f.i >= len(f.batches) {
-		return nil, io.EOF
+		return milvusclient.ResultSet{}, io.EOF
 	}
 	b := f.batches[f.i]
 	f.i++
 	return b, nil
 }
 
-func fileBatch(files ...string) client.ResultSet {
-	return client.ResultSet{entity.NewColumnVarChar(milvusFileField, files)}
+func fileBatch(files ...string) milvusclient.ResultSet {
+	return milvusclient.ResultSet{Fields: milvusclient.DataSet{column.NewColumnVarChar(milvusFileField, files)}}
 }
 
 func newSweepStore(fc *fakeDeleteClient, iter *fakeRowIterator) *Store {
 	s := newCaptureStore(fc)
-	s.iterFactory = func(context.Context, *client.QueryIteratorOption) (milvusRowIterator, error) {
+	s.iterFactory = func(context.Context, milvusclient.QueryIteratorOption) (milvusRowIterator, error) {
 		return iter, nil
 	}
 	return s
@@ -390,7 +392,7 @@ func newSweepStore(fc *fakeDeleteClient, iter *fakeRowIterator) *Store {
 // 入口，删掉的文件行永不过期，Hybrid 下幽灵片段被 RRF 当跨路共识放大）。
 func TestMilvusSweepDeletesStaleFiles(t *testing.T) {
 	fc := &fakeDeleteClient{}
-	iter := &fakeRowIterator{batches: []client.ResultSet{
+	iter := &fakeRowIterator{batches: []milvusclient.ResultSet{
 		fileBatch("a.md", "b.md"),
 		fileBatch("b.md", "c.md"), // 跨批重复的 b.md 只删一次
 	}}
@@ -411,7 +413,7 @@ func TestMilvusSweepDeletesStaleFiles(t *testing.T) {
 func TestMilvusSweepMatchesStoredIdentity(t *testing.T) {
 	deep := strings.Repeat("深目录/", 128) + "one.md" // >512 字节
 	fc := &fakeDeleteClient{}
-	iter := &fakeRowIterator{batches: []client.ResultSet{
+	iter := &fakeRowIterator{batches: []milvusclient.ResultSet{
 		fileBatch(rag.FileStored(deep), "stale.md"),
 	}}
 	if err := newSweepStore(fc, iter).Sweep(context.Background(), []string{deep}); err != nil {
@@ -426,7 +428,7 @@ func TestMilvusSweepMatchesStoredIdentity(t *testing.T) {
 // 重扫后目录为空），删除顺序确定。
 func TestMilvusSweepEmptyLiveClearsCollection(t *testing.T) {
 	fc := &fakeDeleteClient{}
-	iter := &fakeRowIterator{batches: []client.ResultSet{fileBatch("b.md", "a.md")}}
+	iter := &fakeRowIterator{batches: []milvusclient.ResultSet{fileBatch("b.md", "a.md")}}
 	if err := newSweepStore(fc, iter).Sweep(context.Background(), nil); err != nil {
 		t.Fatal(err)
 	}
@@ -452,8 +454,8 @@ func TestMilvusSweepIteratorError(t *testing.T) {
 // 显式报错而非把集合当成空（否则一次查询形态漂移就会误清全库）。
 func TestMilvusSweepRejectsMissingFileColumn(t *testing.T) {
 	fc := &fakeDeleteClient{}
-	iter := &fakeRowIterator{batches: []client.ResultSet{
-		{entity.NewColumnVarChar(milvusContentField, []string{"x"})},
+	iter := &fakeRowIterator{batches: []milvusclient.ResultSet{
+		{Fields: milvusclient.DataSet{column.NewColumnVarChar(milvusContentField, []string{"x"})}},
 	}}
 	err := newSweepStore(fc, iter).Sweep(context.Background(), nil)
 	if err == nil || !strings.Contains(err.Error(), milvusFileField) {

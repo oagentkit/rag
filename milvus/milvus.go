@@ -25,12 +25,16 @@ import (
 	"strings"
 
 	"github.com/cloudwego/eino/components/tool"
-	"github.com/milvus-io/milvus-sdk-go/v2/client"
-	"github.com/milvus-io/milvus-sdk-go/v2/entity"
+	"github.com/milvus-io/milvus/client/v2/column"
+	"github.com/milvus-io/milvus/client/v2/entity"
+	"github.com/milvus-io/milvus/client/v2/index"
+	"github.com/milvus-io/milvus/client/v2/milvusclient"
 
 	"github.com/oagentkit/rag"
 	"github.com/oekit/logx"
 	"github.com/oekit/pkg/errors"
+
+	"google.golang.org/grpc"
 )
 
 // milvusLog 包级组件 logger（ekit v0.31 Delegating 纪律：包归属用 component 属性
@@ -71,14 +75,36 @@ type Config struct {
 	NProbe     int               // 搜索时的 nprobe，默认 16
 }
 
+// milvusClient 是 Store 依赖的 Milvus 客户端最小面：*milvusclient.Client
+// 天然满足，单测可嵌入 *milvusclient.Client 覆写个别方法注入桩。
+type milvusClient interface {
+	Close(ctx context.Context) error
+	HasCollection(ctx context.Context, option milvusclient.HasCollectionOption, callOptions ...grpc.CallOption) (bool, error)
+	CreateCollection(ctx context.Context, option milvusclient.CreateCollectionOption, callOptions ...grpc.CallOption) error
+	DropCollection(ctx context.Context, option milvusclient.DropCollectionOption, callOptions ...grpc.CallOption) error
+	DescribeCollection(ctx context.Context, option milvusclient.DescribeCollectionOption, callOptions ...grpc.CallOption) (*entity.Collection, error)
+	CreateIndex(ctx context.Context, option milvusclient.CreateIndexOption, callOptions ...grpc.CallOption) (*milvusclient.CreateIndexTask, error)
+	LoadCollection(ctx context.Context, option milvusclient.LoadCollectionOption, callOptions ...grpc.CallOption) (milvusclient.LoadTask, error)
+	GetLoadState(ctx context.Context, option milvusclient.GetLoadStateOption, callOptions ...grpc.CallOption) (entity.LoadState, error)
+	ListIndexes(ctx context.Context, opt milvusclient.ListIndexOption, callOptions ...grpc.CallOption) ([]string, error)
+	DescribeIndex(ctx context.Context, opt milvusclient.DescribeIndexOption, callOptions ...grpc.CallOption) (milvusclient.IndexDescription, error)
+	Upsert(ctx context.Context, option milvusclient.UpsertOption, callOptions ...grpc.CallOption) (milvusclient.UpsertResult, error)
+	Delete(ctx context.Context, option milvusclient.DeleteOption, callOptions ...grpc.CallOption) (milvusclient.DeleteResult, error)
+	Flush(ctx context.Context, option milvusclient.FlushOption, callOptions ...grpc.CallOption) (*milvusclient.FlushTask, error)
+	Search(ctx context.Context, option milvusclient.SearchOption, callOptions ...grpc.CallOption) ([]milvusclient.ResultSet, error)
+	QueryIterator(ctx context.Context, option milvusclient.QueryIteratorOption, callOptions ...grpc.CallOption) (milvusclient.QueryIterator, error)
+}
+
+var _ milvusClient = (*milvusclient.Client)(nil)
+
 // Store Milvus 向量检索后端。
 type Store struct {
 	cfg      Config
-	client   client.Client
+	client   milvusClient
 	embedder rag.Embedder
 	// iterFactory 对账查询游标工厂（oagentkit/rag#137）：nil 走 SDK
 	// QueryIterator；测试注入桩以验证 Sweep 对账逻辑，不依赖真库。
-	iterFactory func(ctx context.Context, opt *client.QueryIteratorOption) (milvusRowIterator, error)
+	iterFactory func(ctx context.Context, opt milvusclient.QueryIteratorOption) (milvusRowIterator, error)
 }
 
 // 本后端满足根包的检索契约（Chunk/Filter 形态与接口形状均取自根包）。
@@ -110,7 +136,7 @@ func NewStore(ctx context.Context, cfg Config, embedder rag.Embedder) (*Store, e
 	}
 	cfg = cfg.withDefaults(embedder.Dim())
 
-	c, err := client.NewClient(ctx, client.Config{Address: cfg.Address})
+	c, err := milvusclient.New(ctx, &milvusclient.ClientConfig{Address: cfg.Address})
 	if err != nil {
 		return nil, fmt.Errorf("milvus: 连接失败 %s: %w", cfg.Address, err)
 	}
@@ -119,7 +145,7 @@ func NewStore(ctx context.Context, cfg Config, embedder rag.Embedder) (*Store, e
 
 	// 自动建表
 	if err := s.ensureCollection(ctx); err != nil {
-		_ = c.Close()
+		_ = c.Close(ctx)
 		return nil, err
 	}
 
@@ -128,7 +154,7 @@ func NewStore(ctx context.Context, cfg Config, embedder rag.Embedder) (*Store, e
 
 // ensureCollection 确保集合存在，不存在则创建。
 func (s *Store) ensureCollection(ctx context.Context) error {
-	has, err := s.client.HasCollection(ctx, s.cfg.Collection)
+	has, err := s.client.HasCollection(ctx, milvusclient.NewHasCollectionOption(s.cfg.Collection))
 	if err != nil {
 		return fmt.Errorf("milvus: 检查集合失败: %w", err)
 	}
@@ -141,27 +167,32 @@ func (s *Store) ensureCollection(ctx context.Context) error {
 		WithDescription("agentkit knowledge base").
 		// 主键 = file + "#chunk_N"：上限须 ≥ file 上限 + 后缀余量（此前 128
 		// 与 file 字段 512 不一致，深路径文件的 Upsert 必因主键超长失败）
-		WithField(entity.NewField().WithName(milvusIDField).WithDataType(entity.FieldTypeVarChar).WithMaxLength(milvusIDMaxLen).WithIsPrimaryKey(true)).
-		WithField(entity.NewField().WithName(milvusContentField).WithDataType(entity.FieldTypeVarChar).WithMaxLength(milvusContentMaxLen)).
-		WithField(entity.NewField().WithName(milvusFileField).WithDataType(entity.FieldTypeVarChar).WithMaxLength(rag.FileStoredMaxLen)).
-		WithField(entity.NewField().WithName(milvusHeadingField).WithDataType(entity.FieldTypeVarChar).WithMaxLength(milvusHeadingMaxLen)).
+		WithField(entity.NewField().WithName(milvusIDField).WithDataType(entity.FieldTypeVarChar).WithMaxLength(int64(milvusIDMaxLen)).WithIsPrimaryKey(true)).
+		WithField(entity.NewField().WithName(milvusContentField).WithDataType(entity.FieldTypeVarChar).WithMaxLength(int64(milvusContentMaxLen))).
+		WithField(entity.NewField().WithName(milvusFileField).WithDataType(entity.FieldTypeVarChar).WithMaxLength(int64(rag.FileStoredMaxLen))).
+		WithField(entity.NewField().WithName(milvusHeadingField).WithDataType(entity.FieldTypeVarChar).WithMaxLength(int64(milvusHeadingMaxLen))).
 		WithField(entity.NewField().WithName(milvusVectorField).WithDataType(entity.FieldTypeFloatVector).WithDim(int64(s.cfg.Dimension)))
 
-	if err := s.client.CreateCollection(ctx, schema, entity.DefaultShardNumber); err != nil {
+	if err := s.client.CreateCollection(ctx, milvusclient.NewCreateCollectionOption(s.cfg.Collection, schema).WithShardNum(entity.DefaultShardNumber)); err != nil {
 		return fmt.Errorf("milvus: 创建集合失败: %w", err)
 	}
 
 	// 创建向量索引
-	idx, err := entity.NewIndexIvfFlat(s.cfg.MetricType, 128)
+	idx := index.NewIvfFlatIndex(s.cfg.MetricType, 128)
+	task, err := s.client.CreateIndex(ctx, milvusclient.NewCreateIndexOption(s.cfg.Collection, milvusVectorField, idx))
 	if err != nil {
-		return fmt.Errorf("milvus: 创建索引参数失败: %w", err)
+		return fmt.Errorf("milvus: 创建索引失败: %w", err)
 	}
-	if err := s.client.CreateIndex(ctx, s.cfg.Collection, milvusVectorField, idx, false); err != nil {
+	if err := task.Await(ctx); err != nil {
 		return fmt.Errorf("milvus: 创建索引失败: %w", err)
 	}
 
 	// 加载集合到内存
-	if err := s.client.LoadCollection(ctx, s.cfg.Collection, false); err != nil {
+	loadTask, err := s.client.LoadCollection(ctx, milvusclient.NewLoadCollectionOption(s.cfg.Collection))
+	if err != nil {
+		return fmt.Errorf("milvus: 加载集合失败: %w", err)
+	}
+	if err := loadTask.Await(ctx); err != nil {
 		return fmt.Errorf("milvus: 加载集合失败: %w", err)
 	}
 
@@ -184,7 +215,7 @@ func (s *Store) ensureCollection(ctx context.Context) error {
 //     IVF_FLAT 的 nprobe 参数并携带 cfg.MetricType，索引缺失/类型不符/metric
 //     不符都会让构造期全绿、首次 Search 才在服务端深处报错。
 func (s *Store) verifyExistingCollection(ctx context.Context) error {
-	col, err := s.client.DescribeCollection(ctx, s.cfg.Collection)
+	col, err := s.client.DescribeCollection(ctx, milvusclient.NewDescribeCollectionOption(s.cfg.Collection))
 	if err != nil {
 		return fmt.Errorf("milvus: 描述已有集合失败: %w", err)
 	}
@@ -265,12 +296,16 @@ func (s *Store) verifyExistingCollection(ctx context.Context) error {
 
 	// 未加载补 Load：外部建而不 load / 手工 release 过的集合，Search 直接
 	// "collection not loaded"——与创建路径的收尾加载同语义。
-	state, err := s.client.GetLoadState(ctx, s.cfg.Collection, nil)
+	state, err := s.client.GetLoadState(ctx, milvusclient.NewGetLoadStateOption(s.cfg.Collection))
 	if err != nil {
 		return fmt.Errorf("milvus: 查询已有集合加载态失败: %w", err)
 	}
-	if state != entity.LoadStateLoaded {
-		if err := s.client.LoadCollection(ctx, s.cfg.Collection, false); err != nil {
+	if state.State != entity.LoadStateLoaded {
+		loadTask, err := s.client.LoadCollection(ctx, milvusclient.NewLoadCollectionOption(s.cfg.Collection))
+		if err != nil {
+			return fmt.Errorf("milvus: 已有集合未加载，补加载失败: %w", err)
+		}
+		if err := loadTask.Await(ctx); err != nil {
 			return fmt.Errorf("milvus: 已有集合未加载，补加载失败: %w", err)
 		}
 	}
@@ -286,13 +321,21 @@ func (s *Store) verifyExistingCollection(ctx context.Context) error {
 // metric 判定大小写不敏感（Milvus 度量名大小写不敏感）；metric_type 参数缺失
 // = 无法确认一致性，与漂移同档拒绝（对齐 dim 的 fail-closed 判据，#117）。
 func (s *Store) verifyVectorIndex(ctx context.Context) error {
-	indexes, err := s.client.DescribeIndex(ctx, s.cfg.Collection, milvusVectorField)
+	names, err := s.client.ListIndexes(ctx, milvusclient.NewListIndexOption(s.cfg.Collection).WithFieldName(milvusVectorField))
 	if err != nil {
 		return fmt.Errorf("milvus: 描述已有集合索引失败: %w", err)
 	}
-	if len(indexes) == 0 {
+	if len(names) == 0 {
 		return fmt.Errorf("milvus: 已有集合 %q 向量字段 %s 无索引（本仓固定按 IVF_FLAT 检索，无索引/索引缺失会在首次 Search 于服务端深处报错，换集合名或清理后重建）",
 			s.cfg.Collection, milvusVectorField)
+	}
+	indexes := make([]index.Index, 0, len(names))
+	for _, name := range names {
+		desc, err := s.client.DescribeIndex(ctx, milvusclient.NewDescribeIndexOption(s.cfg.Collection, name))
+		if err != nil {
+			return fmt.Errorf("milvus: 描述已有集合索引失败: %w", err)
+		}
+		indexes = append(indexes, desc.Index)
 	}
 	wantMetric := s.cfg.MetricType
 	if wantMetric == "" {
@@ -303,14 +346,14 @@ func (s *Store) verifyVectorIndex(ctx context.Context) error {
 	for _, idx := range indexes {
 		metric := idx.Params()[milvusMetricTypeParam]
 		observed = append(observed, fmt.Sprintf("%s(index_type=%s, metric_type=%s)", idx.Name(), idx.IndexType(), metric))
-		if idx.IndexType() != entity.IvfFlat || metric == "" {
+		if idx.IndexType() != index.IvfFlat || metric == "" {
 			continue
 		}
 		if strings.EqualFold(metric, string(wantMetric)) {
 			return nil
 		}
 	}
-	if len(indexes) == 1 && indexes[0].IndexType() == entity.IvfFlat && indexes[0].Params()[milvusMetricTypeParam] == "" {
+	if len(indexes) == 1 && indexes[0].IndexType() == index.IvfFlat && indexes[0].Params()[milvusMetricTypeParam] == "" {
 		return fmt.Errorf("milvus: 已有集合 %q 的 IVF_FLAT 索引 %q 缺 metric_type 参数，无法确认度量一致性（与度量漂移同档拒绝带病运行，换集合名或清理后重建）",
 			s.cfg.Collection, indexes[0].Name())
 	}
@@ -375,7 +418,11 @@ func (s *Store) IndexQuiet(ctx context.Context, file string, content string) err
 
 // Flush 持久化本集合全部未落盘写入（批量写入收尾点）。
 func (s *Store) Flush(ctx context.Context) error {
-	if err := s.client.Flush(ctx, s.cfg.Collection, false); err != nil {
+	task, err := s.client.Flush(ctx, milvusclient.NewFlushOption(s.cfg.Collection))
+	if err != nil {
+		return fmt.Errorf("milvus: flush 失败: %w", err)
+	}
+	if err := task.Await(ctx); err != nil {
 		return fmt.Errorf("milvus: flush 失败: %w", err)
 	}
 	return nil
@@ -445,15 +492,16 @@ func (s *Store) upsertChunks(ctx context.Context, rows []milvusRow, vectors [][]
 	for i, r := range rows {
 		ids[i], texts[i], files[i], headings[i] = r.id, r.content, r.file, r.heading
 	}
-	idCol := entity.NewColumnVarChar(milvusIDField, ids)
-	contentCol := entity.NewColumnVarChar(milvusContentField, texts)
-	fileCol := entity.NewColumnVarChar(milvusFileField, files)
-	headingCol := entity.NewColumnVarChar(milvusHeadingField, headings)
-	vectorCol := entity.NewColumnFloatVector(milvusVectorField, s.cfg.Dimension, vectors)
+	idCol := column.NewColumnVarChar(milvusIDField, ids)
+	contentCol := column.NewColumnVarChar(milvusContentField, texts)
+	fileCol := column.NewColumnVarChar(milvusFileField, files)
+	headingCol := column.NewColumnVarChar(milvusHeadingField, headings)
+	vectorCol := column.NewColumnFloatVector(milvusVectorField, s.cfg.Dimension, vectors)
 
 	// Upsert 而非 Insert：主键确定性（file#chunk_N），重复 Index 同一文件时
 	// 覆盖旧行——否则消费方每次重启重刷都会累积重复主键行挤占 topK 名额
-	if _, err := s.client.Upsert(ctx, s.cfg.Collection, "", idCol, contentCol, fileCol, headingCol, vectorCol); err != nil {
+	opt := milvusclient.NewColumnBasedInsertOption(s.cfg.Collection, idCol, contentCol, fileCol, headingCol, vectorCol)
+	if _, err := s.client.Upsert(ctx, opt); err != nil {
 		return fmt.Errorf("milvus: 插入失败: %w", err)
 	}
 	return nil
@@ -464,7 +512,8 @@ func (s *Store) upsertChunks(ctx context.Context, rows []milvusRow, vectors [][]
 // 路径拼表达式，对超限截断落库的行永远命不中，删除静默 no-op，每次重索引
 // 累积 stale 行污染检索。
 func (s *Store) DeleteFile(ctx context.Context, file string) error {
-	return s.client.Delete(ctx, s.cfg.Collection, "", milvusDeleteExpr(file))
+	_, err := s.client.Delete(ctx, milvusclient.NewDeleteOption(s.cfg.Collection).WithExpr(milvusDeleteExpr(file)))
+	return err
 }
 
 // milvusDeleteExpr 删除表达式：命中 file 字段的两种身份形态——落库形态
@@ -480,10 +529,10 @@ func milvusDeleteExpr(file string) string {
 		milvusFileField, escapeMilvus(stored), milvusFileField, escapeMilvus(file))
 }
 
-// milvusRowIterator 对账查询游标的最小读面（client.QueryIterator 满足，
+// milvusRowIterator 对账查询游标的最小读面（milvusclient.QueryIterator 满足，
 // 测试可注入桩，oagentkit/rag#137）。
 type milvusRowIterator interface {
-	Next(ctx context.Context) (client.ResultSet, error)
+	Next(ctx context.Context) (milvusclient.ResultSet, error)
 }
 
 // Sweep 对账删除：集合中 file 不在 liveFiles 里的行全部删除（oagentkit/rag#137）。
@@ -534,8 +583,8 @@ func (s *Store) staleFiles(ctx context.Context, live map[string]struct{}) (map[s
 		if err != nil {
 			return nil, fmt.Errorf("milvus: 对账查询失败: %w", err)
 		}
-		var fileCol entity.Column
-		for _, col := range rs {
+		var fileCol column.Column
+		for _, col := range rs.Fields {
 			if col.Name() == milvusFileField {
 				fileCol = col
 				break
@@ -558,8 +607,8 @@ func (s *Store) staleFiles(ctx context.Context, live map[string]struct{}) (map[s
 
 // newRowIterator 打开对账游标（SDK QueryIterator 分批读全集合 file 列）。
 func (s *Store) newRowIterator(ctx context.Context) (milvusRowIterator, error) {
-	opt := client.NewQueryIteratorOption(s.cfg.Collection).
-		WithExpr(fmt.Sprintf(`%s != ""`, milvusIDField)).
+	opt := milvusclient.NewQueryIteratorOption(s.cfg.Collection).
+		WithFilter(fmt.Sprintf(`%s != ""`, milvusIDField)).
 		WithOutputFields(milvusFileField).
 		WithBatchSize(milvusSweepBatchSize)
 	if s.iterFactory != nil {
@@ -626,14 +675,14 @@ func milvusFilterExpr(filter rag.Filter) (string, error) {
 }
 
 // searchChunks 执行向量检索（参数构造错误显式返回——吞掉后 nil sp 的报错晦涩难排查）。
-func (s *Store) searchChunks(ctx context.Context, expr string, vec []float32, topK int) ([]client.SearchResult, error) {
-	sp, err := entity.NewIndexIvfFlatSearchParam(s.cfg.NProbe)
-	if err != nil {
-		return nil, fmt.Errorf("milvus: 搜索参数构造失败（nprobe=%d）: %w", s.cfg.NProbe, err)
-	}
-	results, err := s.client.Search(ctx, s.cfg.Collection, nil, expr,
-		[]string{milvusIDField, milvusContentField, milvusFileField, milvusHeadingField},
-		[]entity.Vector{entity.FloatVector(vec)}, milvusVectorField, s.cfg.MetricType, topK, sp)
+func (s *Store) searchChunks(ctx context.Context, expr string, vec []float32, topK int) ([]milvusclient.ResultSet, error) {
+	opt := milvusclient.NewSearchOption(s.cfg.Collection, topK, []entity.Vector{entity.FloatVector(vec)}).
+		WithANNSField(milvusVectorField).
+		WithFilter(expr).
+		WithOutputFields(milvusIDField, milvusContentField, milvusFileField, milvusHeadingField).
+		WithAnnParam(index.NewIvfAnnParam(s.cfg.NProbe)).
+		WithSearchParam("metric_type", string(s.cfg.MetricType))
+	results, err := s.client.Search(ctx, opt)
 	if err != nil {
 		return nil, fmt.Errorf("milvus: 搜索失败: %w", err)
 	}
@@ -644,26 +693,13 @@ func (s *Store) searchChunks(ctx context.Context, expr string, vec []float32, to
 // 回传主键到 Chunk.ID：Hybrid 的 RRF 融合按 ID 跨路归并共识——此前命中 chunk
 // ID 恒空，只能靠内容回退 key，与 Local 路（file#chunk_N）对不上号，跨路共识
 // 加权失效（rag#40）。
-func milvusHitChunks(res client.SearchResult) []rag.Chunk {
+func milvusHitChunks(res milvusclient.ResultSet) []rag.Chunk {
 	chunks := make([]rag.Chunk, 0, res.ResultCount)
 
-	var idCol *entity.ColumnVarChar
-	var contentCol *entity.ColumnVarChar
-	var fileCol *entity.ColumnVarChar
-	var headingCol *entity.ColumnVarChar
-
-	for _, field := range res.Fields {
-		switch field.Name() {
-		case milvusIDField:
-			idCol, _ = field.(*entity.ColumnVarChar)
-		case milvusContentField:
-			contentCol, _ = field.(*entity.ColumnVarChar)
-		case milvusFileField:
-			fileCol, _ = field.(*entity.ColumnVarChar)
-		case milvusHeadingField:
-			headingCol, _ = field.(*entity.ColumnVarChar)
-		}
-	}
+	idCol := res.GetColumn(milvusIDField)
+	contentCol := res.GetColumn(milvusContentField)
+	fileCol := res.GetColumn(milvusFileField)
+	headingCol := res.GetColumn(milvusHeadingField)
 
 	scores := res.Scores
 	for i := range res.ResultCount {
@@ -707,17 +743,17 @@ func (s *Store) AsTool() tool.BaseTool {
 // 收口钩子（bootstrap AddResource 同型）直连而设。
 func (s *Store) Close(ctx context.Context) error {
 	if s.client != nil {
-		return s.client.Close()
+		return s.client.Close(ctx)
 	}
 	return nil
 }
 
-// columnValueAt 从VarChar列中安全取值。
-func columnValueAt(col *entity.ColumnVarChar, idx int) string {
+// columnValueAt 从列中安全取值。
+func columnValueAt(col column.Column, idx int) string {
 	if col == nil {
 		return ""
 	}
-	val, err := col.ValueByIdx(idx)
+	val, err := col.GetAsString(idx)
 	if err != nil {
 		return ""
 	}

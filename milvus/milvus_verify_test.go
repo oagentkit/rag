@@ -5,40 +5,74 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/milvus-io/milvus-sdk-go/v2/client"
-	"github.com/milvus-io/milvus-sdk-go/v2/entity"
+	"github.com/milvus-io/milvus/client/v2/entity"
+	"github.com/milvus-io/milvus/client/v2/index"
+	"github.com/milvus-io/milvus/client/v2/milvusclient"
 
 	"github.com/oagentkit/rag"
 	"github.com/oekit/pkg/errors"
+
+	"google.golang.org/grpc"
 )
+
+// fakeIndex 测试用索引描述（实现 index.Index 最小面）。
+type fakeIndex struct {
+	name   string
+	typ    index.IndexType
+	params map[string]string
+}
+
+func (f fakeIndex) Name() string               { return f.name }
+func (f fakeIndex) IndexType() index.IndexType { return f.typ }
+func (f fakeIndex) Params() map[string]string  { return f.params }
 
 // fakeVerifyClient 实现 verifyExistingCollection 用到的面：
 // DescribeCollection（形状）、GetLoadState（加载态，返回 Loaded 免补加载）
-// 与 DescribeIndex（索引面，#134）。
+// 与 ListIndexes/DescribeIndex（索引面，#134）。
 type fakeVerifyClient struct {
-	client.Client
+	*milvusclient.Client
 	col      *entity.Collection
-	indexes  []entity.Index
+	indexes  []index.Index
 	indexErr error
 }
 
-func (f *fakeVerifyClient) DescribeCollection(_ context.Context, _ string) (*entity.Collection, error) {
+func (f *fakeVerifyClient) DescribeCollection(_ context.Context, _ milvusclient.DescribeCollectionOption, _ ...grpc.CallOption) (*entity.Collection, error) {
 	return f.col, nil
 }
 
-func (f *fakeVerifyClient) GetLoadState(_ context.Context, _ string, _ []string) (entity.LoadState, error) {
-	return entity.LoadStateLoaded, nil
+func (f *fakeVerifyClient) GetLoadState(_ context.Context, _ milvusclient.GetLoadStateOption, _ ...grpc.CallOption) (entity.LoadState, error) {
+	return entity.LoadState{State: entity.LoadStateLoaded}, nil
 }
 
-func (f *fakeVerifyClient) DescribeIndex(_ context.Context, _ string, _ string, _ ...client.IndexOption) ([]entity.Index, error) {
-	return f.indexes, f.indexErr
+func (f *fakeVerifyClient) ListIndexes(_ context.Context, _ milvusclient.ListIndexOption, _ ...grpc.CallOption) ([]string, error) {
+	if f.indexErr != nil {
+		return nil, f.indexErr
+	}
+	names := make([]string, 0, len(f.indexes))
+	for _, idx := range f.indexes {
+		names = append(names, idx.Name())
+	}
+	return names, nil
+}
+
+func (f *fakeVerifyClient) DescribeIndex(_ context.Context, opt milvusclient.DescribeIndexOption, _ ...grpc.CallOption) (milvusclient.IndexDescription, error) {
+	if f.indexErr != nil {
+		return milvusclient.IndexDescription{}, f.indexErr
+	}
+	want := opt.Request().GetIndexName()
+	for _, idx := range f.indexes {
+		if idx.Name() == want {
+			return milvusclient.IndexDescription{Index: idx}, nil
+		}
+	}
+	return milvusclient.IndexDescription{}, nil
 }
 
 // goodVectorIndex 创建路径同款索引：IVF_FLAT + COSINE。
-func goodVectorIndex() entity.Index {
-	return entity.NewGenericIndex("vec_idx", entity.IvfFlat, map[string]string{
+func goodVectorIndex() index.Index {
+	return fakeIndex{name: "vec_idx", typ: index.IvfFlat, params: map[string]string{
 		milvusMetricTypeParam: string(entity.COSINE),
-	})
+	}}
 }
 
 // verifyStore 以「创建路径同款 schema」为基线构造存在路径校验的 store：
@@ -47,22 +81,22 @@ func verifyStore(t *testing.T, mutate func(schema *entity.Schema)) *Store {
 	t.Helper()
 	schema := entity.NewSchema().
 		WithName("c").
-		WithField(entity.NewField().WithName(milvusIDField).WithDataType(entity.FieldTypeVarChar).WithMaxLength(milvusIDMaxLen).WithIsPrimaryKey(true)).
-		WithField(entity.NewField().WithName(milvusContentField).WithDataType(entity.FieldTypeVarChar).WithMaxLength(milvusContentMaxLen)).
-		WithField(entity.NewField().WithName(milvusFileField).WithDataType(entity.FieldTypeVarChar).WithMaxLength(rag.FileStoredMaxLen)).
-		WithField(entity.NewField().WithName(milvusHeadingField).WithDataType(entity.FieldTypeVarChar).WithMaxLength(milvusHeadingMaxLen)).
-		WithField(entity.NewField().WithName(milvusVectorField).WithDataType(entity.FieldTypeFloatVector).WithDim(1024))
+		WithField(entity.NewField().WithName(milvusIDField).WithDataType(entity.FieldTypeVarChar).WithMaxLength(int64(milvusIDMaxLen)).WithIsPrimaryKey(true)).
+		WithField(entity.NewField().WithName(milvusContentField).WithDataType(entity.FieldTypeVarChar).WithMaxLength(int64(milvusContentMaxLen))).
+		WithField(entity.NewField().WithName(milvusFileField).WithDataType(entity.FieldTypeVarChar).WithMaxLength(int64(rag.FileStoredMaxLen))).
+		WithField(entity.NewField().WithName(milvusHeadingField).WithDataType(entity.FieldTypeVarChar).WithMaxLength(int64(milvusHeadingMaxLen))).
+		WithField(entity.NewField().WithName(milvusVectorField).WithDataType(entity.FieldTypeFloatVector).WithDim(int64(1024)))
 	if mutate != nil {
 		mutate(schema)
 	}
 	return &Store{
 		cfg:    Config{Collection: "c", Dimension: 1024, MetricType: entity.COSINE},
-		client: &fakeVerifyClient{col: &entity.Collection{Schema: schema}, indexes: []entity.Index{goodVectorIndex()}},
+		client: &fakeVerifyClient{col: &entity.Collection{Schema: schema}, indexes: []index.Index{goodVectorIndex()}},
 	}
 }
 
 // verifyStoreWithIndexes 基线 store + 指定索引面。
-func verifyStoreWithIndexes(t *testing.T, indexes ...entity.Index) *Store {
+func verifyStoreWithIndexes(t *testing.T, indexes ...index.Index) *Store {
 	t.Helper()
 	s := verifyStore(t, nil)
 	s.client.(*fakeVerifyClient).indexes = indexes
@@ -164,9 +198,9 @@ func TestVerifyExistingCollectionAcceptsWiderOrMissingIDMaxLength(t *testing.T) 
 // #134：外部建的 HNSW 索引集合构造期必须拒绝——searchChunks 固定发 IVF_FLAT
 // 的 nprobe 参数，索引类型不匹配会在首次 Search 于服务端深处报错。
 func TestVerifyExistingCollectionRejectsNonIVFFlatIndex(t *testing.T) {
-	hnsw := entity.NewGenericIndex("hnsw_idx", entity.HNSW, map[string]string{
+	hnsw := fakeIndex{name: "hnsw_idx", typ: index.HNSW, params: map[string]string{
 		milvusMetricTypeParam: string(entity.COSINE),
-	})
+	}}
 	err := verifyStoreWithIndexes(t, hnsw).verifyExistingCollection(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "HNSW") || !strings.Contains(err.Error(), "IVF_FLAT") {
 		t.Fatalf("HNSW 索引应拒绝并点名类型差异: %v", err)
@@ -176,9 +210,9 @@ func TestVerifyExistingCollectionRejectsNonIVFFlatIndex(t *testing.T) {
 // #134：索引 metric 与配置不一致（L2 vs 缺省 COSINE）必须拒绝——Search 携带
 // cfg.MetricType，与索引度量不匹配同样在服务端深处报错。
 func TestVerifyExistingCollectionRejectsMetricMismatch(t *testing.T) {
-	l2 := entity.NewGenericIndex("vec_idx", entity.IvfFlat, map[string]string{
+	l2 := fakeIndex{name: "vec_idx", typ: index.IvfFlat, params: map[string]string{
 		milvusMetricTypeParam: string(entity.L2),
-	})
+	}}
 	err := verifyStoreWithIndexes(t, l2).verifyExistingCollection(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "L2") || !strings.Contains(err.Error(), "COSINE") {
 		t.Fatalf("L2 索引与 COSINE 配置应拒绝并点名度量差异: %v", err)
@@ -196,7 +230,7 @@ func TestVerifyExistingCollectionRejectsMissingIndex(t *testing.T) {
 // #134：索引缺 metric_type 参数 = 无法确认度量一致性，与漂移同档拒绝（对齐
 // dim 的 fail-closed 判据）。
 func TestVerifyExistingCollectionRejectsMissingMetricParam(t *testing.T) {
-	noMetric := entity.NewGenericIndex("vec_idx", entity.IvfFlat, map[string]string{})
+	noMetric := fakeIndex{name: "vec_idx", typ: index.IvfFlat, params: map[string]string{}}
 	err := verifyStoreWithIndexes(t, noMetric).verifyExistingCollection(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "metric_type") {
 		t.Fatalf("缺 metric_type 应拒绝: %v", err)
@@ -215,9 +249,9 @@ func TestVerifyExistingCollectionPropagatesIndexError(t *testing.T) {
 
 // #134 对照组：metric 大小写不敏感（Milvus 度量名大小写不敏感），不应误拦。
 func TestVerifyExistingCollectionAcceptsMetricCaseInsensitive(t *testing.T) {
-	lower := entity.NewGenericIndex("vec_idx", entity.IvfFlat, map[string]string{
+	lower := fakeIndex{name: "vec_idx", typ: index.IvfFlat, params: map[string]string{
 		milvusMetricTypeParam: "cosine",
-	})
+	}}
 	if err := verifyStoreWithIndexes(t, lower).verifyExistingCollection(context.Background()); err != nil {
 		t.Fatalf("metric 大小写不同应按一致放行: %v", err)
 	}
