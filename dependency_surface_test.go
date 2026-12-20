@@ -15,7 +15,7 @@ import (
 // 只能看见**直接** import，看不见传递链（sdk 的重传递依赖正是从传递链进来的）。
 
 // vectorSDKPrefix 向量 sdk 的 import 路径前缀。
-const vectorSDKPrefix = "github.com/milvus-io/milvus-sdk-go"
+const vectorSDKPrefix = "github.com/milvus-io/milvus/client/v2"
 
 // vectorSDKHeavyDeps 向量 sdk 的重传递依赖（矩阵最重传递链）：根包不得链。
 var vectorSDKHeavyDeps = []string{
