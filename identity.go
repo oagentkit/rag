@@ -53,8 +53,15 @@ func FileStored(file string) string {
 // TruncateUTF8 按字节上限截断，不劈开多字节 rune（截断结果仍是合法 UTF-8——
 // 劈半的 rune 落库即乱码）。s 不超限时原样返回（零拷贝）。
 //
+// maxBytes < 0 视为非法上限，归一为空串（oagentkit/rag#211：此前负值落到
+// s[:maxBytes] 直接 slice bounds panic；与同矩阵 oekit/pkg/stringx.TruncBytes
+// 的负预算口径一致——非法上限按「全部截断」处理）。
+//
 // 导出面（向量后端子包据此裁剪 content/heading 列值）：截断规则单源。
 func TruncateUTF8(s string, maxBytes int) string {
+	if maxBytes < 0 {
+		return ""
+	}
 	if len(s) <= maxBytes {
 		return s
 	}
