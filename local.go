@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -77,6 +78,8 @@ func NewLocal(dir string) (*Local, error) {
 // ctx 取消/超时在三个检查点生效（oagentkit/rag#133：此前注释自称"无阻塞点"
 // 却同步全目录 Rescan，取消承诺落空）：入口、重扫触发点（目录遍历的条目间
 // 检查）、打分遍历。中止时保留旧索引并返回 ctx.Err()。
+// 返回值是快照：每个 Chunk 的 Metadata 为独立副本（oagentkit/rag#210），
+// 调用方可自由修改，不会反向污染索引或其他调用方的结果。
 // 重扫在锁外进行（构建新索引后原子换入）——并发检索不被文件 I/O 阻塞；
 // 多 goroutine 同时判过期时重扫收敛为单份（scanning 标志让位，换入后对
 // 所有人可见；此前并发各扫一遍，大目录下内存峰值按并发数放大）。
@@ -193,8 +196,13 @@ func topKChunks(ctx context.Context, idx []indexedChunk, idf map[string]float64,
 	slices.SortFunc(heap, func(a, b scored) int { return cmp.Compare(b.s, a.s) })
 	out := make([]Chunk, 0, len(heap))
 	for _, h := range heap {
-		h.c.chunk.Score = h.s // 回填 TF-IDF 相关度（v0.14.3 修：此前恒 0，控制台/工具侧分值展示全空）
-		out = append(out, h.c.chunk)
+		c := h.c.chunk
+		c.Score = h.s // 回填 TF-IDF 相关度（v0.14.3 修：此前恒 0，控制台/工具侧分值展示全空）
+		// 返回前克隆 Metadata（oagentkit/rag#210）：索引内部 map 不得外泄——
+		// 此前返回值与索引共享同一张 map，调用方改写会污染后续检索（过滤
+		// 失配），并发检索时更是 map 并发读写（data race / 运行时 fatal）。
+		c.Metadata = maps.Clone(c.Metadata)
+		out = append(out, c)
 	}
 	return out, nil
 }
