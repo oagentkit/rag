@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -903,4 +904,59 @@ func TestChunkMarkdownFenceShorterLineIsContent(t *testing.T) {
 	if !found {
 		t.Fatalf("4 反引号闭合后正文应照常切块: %+v", chunks)
 	}
+}
+
+// TestRetrieveMetadataSnapshot 回归（oagentkit/rag#210）：Retrieve 返回的
+// Chunk.Metadata 必须是独立副本——此前是索引内部 map 的别名，调用方改写会
+// 反向污染索引（按 file 过滤失配），并发检索时还是 map 并发读写 data race。
+func TestRetrieveMetadataSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.md"), []byte("# 标题\n\nalpha 内容\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	l, err := NewLocal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	chunks, err := l.Retrieve(ctx, "alpha", 5, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(chunks) != 1 {
+		t.Fatalf("应命中 1 条，得到 %d", len(chunks))
+	}
+	chunks[0].Metadata["file"] = "tampered.md"
+	chunks[0].Metadata["extra"] = "x"
+
+	got, err := l.Retrieve(ctx, "alpha", 5, Filter{"file": "a.md"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("调用方改写返回的 Metadata 污染了索引：filter file=a.md 命中 %d 条", len(got))
+	}
+	if got[0].Metadata["file"] != "a.md" || got[0].Metadata["extra"] != "" {
+		t.Fatalf("索引 Metadata 被污染: %v", got[0].Metadata)
+	}
+
+	// 并发读写：返回快照后，多 goroutine 同时改写结果与检索不得触发 data race。
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 50; j++ {
+				cs, err := l.Retrieve(ctx, "alpha", 5, nil)
+				if err != nil {
+					t.Errorf("并发 Retrieve: %v", err)
+					return
+				}
+				for k := range cs {
+					cs[k].Metadata["file"] = "mutated"
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }
