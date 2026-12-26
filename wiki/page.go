@@ -51,6 +51,10 @@ func PageFileName(slug string) string { return slug + ".md" }
 // 规则：非空、≤ 200 字节、不是 "."/".."、不以 "." 开头、首尾无空白、
 // 不以 "." 结尾、不含控制字符与路径/跨平台文件名保留字符（/ \ : * ? " < > |）。
 // Unicode 字母/数字允许（中文 slug 合法）。
+//
+// slug 身份按大小写敏感判定、不做大小写折叠；大小写不敏感文件系统上仅大小写
+// 不同的 slug 会落到同一物理文件，一页一文件后端（fsstore）会拒绝撞名的新建
+// （oagentkit/rag#215）。
 func ValidateSlug(slug string) error {
 	switch {
 	case slug == "":

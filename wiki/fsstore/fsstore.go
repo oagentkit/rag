@@ -8,6 +8,12 @@
 // 文件由 Store.Put 生成；手工放入的 markdown 也必须带 version ≥ 1 的
 // front-matter（updated 可省略，视为零值时间）。
 //
+// slug 身份按大小写敏感判定（与 wiki 契约一致，oagentkit/rag#215）：在大小写
+// 不敏感文件系统（macOS APFS 默认、Windows 全系）上，Get/Delete/按版本更新
+// 要求 slug 与磁盘文件名大小写完全一致，大小写变体视为不存在（ErrNotFound）；
+// 新建页面若与已有文件仅大小写不同会被拒绝（ErrInvalidSlug），不会静默覆盖
+// 另一身份的页面。
+//
 // 生命周期: Experimental——参考实现形态随 wiki 契约演进，未过
 // api-compat.md 晋级三维，初值如实记为不承诺兼容。
 package fsstore
@@ -34,7 +40,10 @@ import (
 // Store 文件系统 Store。含 RWMutex，不可复制。
 type Store struct {
 	dir string
-	mu  sync.RWMutex
+	// caseInsensitive 目录所在文件系统是否大小写不敏感（New 探测）。为 true 时
+	// 一页一文件的身份按目录项原名逐字节判定（oagentkit/rag#215）。
+	caseInsensitive bool
+	mu              sync.RWMutex
 }
 
 var _ wiki.Store = (*Store)(nil)
@@ -54,7 +63,31 @@ func New(dir string) (*Store, error) {
 	if !fi.IsDir() {
 		return nil, errors.Newf("fsstore: %q 不是目录", dir)
 	}
-	return &Store{dir: dir}, nil
+	return &Store{dir: dir, caseInsensitive: probeCaseInsensitive(dir)}, nil
+}
+
+// probeCaseInsensitive 探测 dir 所在文件系统是否大小写不敏感（oagentkit/rag#215）：
+// 建一个含 ASCII 小写字母的临时文件，再用全大写文件名 stat 同一路径——命中即
+// 大小写不敏感。探测文件随即删除；探测失败按大小写敏感处置（保守，不收紧
+// 既有行为）。
+func probeCaseInsensitive(dir string) bool {
+	f, err := os.CreateTemp(dir, ".fsstore-case-probe-*.tmp")
+	if err != nil {
+		return false
+	}
+	name := f.Name()
+	closeErr := f.Close()
+	defer func() { _ = os.Remove(name) }()
+	if closeErr != nil {
+		return false
+	}
+	base := filepath.Base(name)
+	upper := strings.ToUpper(base)
+	if upper == base {
+		return false
+	}
+	_, err = os.Stat(filepath.Join(dir, upper))
+	return err == nil
 }
 
 // Dir 返回存储根目录。
@@ -71,7 +104,7 @@ func (s *Store) Get(ctx context.Context, slug string) (*wiki.Page, error) {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.readPageLocked(slug, path)
+	return s.readPageLocked(slug, path, true)
 }
 
 // List 实现 wiki.Store。只认目录顶层的 *.md；子目录、隐藏文件（含临时文件）
@@ -99,7 +132,8 @@ func (s *Store) List(ctx context.Context) ([]*wiki.Page, error) {
 		if err := wiki.ValidateSlug(slug); err != nil {
 			return nil, errors.Wrapf(err, "fsstore: 文件名 %q 不是合法 slug", name)
 		}
-		p, err := s.readPageLocked(slug, filepath.Join(s.dir, name))
+		// List 的 slug 取自磁盘目录项原名，无需再做大小写精确判定。
+		p, err := s.readPageLocked(slug, filepath.Join(s.dir, name), false)
 		if err != nil {
 			return nil, err
 		}
@@ -125,7 +159,7 @@ func (s *Store) Put(ctx context.Context, page *wiki.Page) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	cur, err := s.readPageLocked(page.Slug, path)
+	cur, err := s.readPageLocked(page.Slug, path, true)
 	created := false
 	switch {
 	case err == nil:
@@ -138,6 +172,15 @@ func (s *Store) Put(ctx context.Context, page *wiki.Page) error {
 	case errors.Is(err, wiki.ErrNotFound):
 		if page.Version != 0 {
 			return errors.Wrapf(wiki.ErrNotFound, "fsstore: slug %q 不存在，无法按版本 %d 更新", page.Slug, page.Version)
+		}
+		// 大小写不敏感文件系统：新建 slug 与已有文件仅大小写不同 ⇒ 物理上是同一
+		// 文件，写入会静默覆盖另一身份的页面——拒绝（oagentkit/rag#215）。
+		if s.caseInsensitive {
+			if variant := s.foldCollision(wiki.PageFileName(page.Slug)); variant != "" {
+				return errors.Wrapf(wiki.ErrInvalidSlug,
+					"fsstore: slug %q 与已有页面 %q 在大小写不敏感文件系统上是同一文件，拒绝写入",
+					page.Slug, strings.TrimSuffix(variant, ".md"))
+			}
 		}
 		created = true
 	default:
@@ -174,7 +217,7 @@ func (s *Store) Delete(ctx context.Context, slug string, expectedVersion uint64)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	cur, err := s.readPageLocked(slug, path)
+	cur, err := s.readPageLocked(slug, path, true)
 	if err != nil {
 		return err
 	}
@@ -190,6 +233,35 @@ func (s *Store) Delete(ctx context.Context, slug string, expectedVersion uint64)
 	return nil
 }
 
+// hasExactEntry 报告 dir 中是否存在名为 name 的目录项（逐字节精确比较，不经
+// 文件系统大小写折叠）。
+func (s *Store) hasExactEntry(name string) bool {
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if e.Name() == name {
+			return true
+		}
+	}
+	return false
+}
+
+// foldCollision 返回 dir 中与 name 仅大小写不同的已有目录项名；无则 ""。
+func (s *Store) foldCollision(name string) string {
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return ""
+	}
+	for _, e := range entries {
+		if n := e.Name(); n != name && strings.EqualFold(n, name) {
+			return n
+		}
+	}
+	return ""
+}
+
 // filePath 把 slug 映射到安全路径（ValidateSlug 拒绝路径分隔符）。
 func (s *Store) filePath(slug string) (string, error) {
 	if err := wiki.ValidateSlug(slug); err != nil {
@@ -199,8 +271,14 @@ func (s *Store) filePath(slug string) (string, error) {
 }
 
 // readPageLocked 读并解析单页。调用方须持锁（Put/Delete 的读-改-写序列
-// 需要互斥）。
-func (s *Store) readPageLocked(slug, path string) (*wiki.Page, error) {
+// 需要互斥）。exact 为 true 时要求磁盘目录项名与 slug 逐字节一致（大小写
+// 不敏感文件系统上的身份判定，oagentkit/rag#215）。
+func (s *Store) readPageLocked(slug, path string, exact bool) (*wiki.Page, error) {
+	if exact && s.caseInsensitive && !s.hasExactEntry(filepath.Base(path)) {
+		// 大小写不敏感文件系统上 os.ReadFile 会命中大小写变体文件，但那是
+		// 另一个 slug 的身份——按目录项原名判定，变体视为不存在。
+		return nil, errors.Wrapf(wiki.ErrNotFound, "slug %q", slug)
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {

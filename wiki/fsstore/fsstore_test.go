@@ -413,3 +413,81 @@ func TestIngestLeavesUnrelatedFileBytesUnchanged(t *testing.T) {
 		t.Fatalf("无关页版本/时间被改写: %+v -> %+v", beforePage, afterPage)
 	}
 }
+
+// fsIsCaseInsensitive 报告 dir 所在文件系统是否大小写不敏感（按平台选择断言）。
+func fsIsCaseInsensitive(t *testing.T, dir string) bool {
+	t.Helper()
+	const probe = "CaseProbeFile.tmp"
+	if err := os.WriteFile(filepath.Join(dir, probe), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := os.Stat(filepath.Join(dir, strings.ToLower(probe)))
+	if rerr := os.Remove(filepath.Join(dir, probe)); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+		t.Fatal(rerr)
+	}
+	if rerr := os.Remove(filepath.Join(dir, strings.ToLower(probe))); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+		t.Fatal(rerr)
+	}
+	return err == nil
+}
+
+// TestSlugCaseFoldIdentity 回归（oagentkit/rag#215）：大小写混用 slug 在大小写
+// 不敏感文件系统（macOS APFS 默认 / Windows）上不得折叠成同一身份——
+// Get/Delete/按版本更新大小写变体必须 ErrNotFound；新建撞名变体在折叠文件系统
+// 上拒绝写入（ErrInvalidSlug），原页面正文与版本不被改写。
+func TestSlugCaseFoldIdentity(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	insensitive := fsIsCaseInsensitive(t, dir)
+	st, err := fsstore.New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upper := &wiki.Page{Slug: "Deploy-Notes", Title: "大写身份页", Body: "大写身份的正文"}
+	if err := st.Put(ctx, upper); err != nil {
+		t.Fatal(err)
+	}
+
+	// 变体身份不存在：Get 必须 ErrNotFound（不得读到 Deploy-Notes）。
+	if _, err := st.Get(ctx, "deploy-notes"); !errors.Is(err, wiki.ErrNotFound) {
+		t.Fatalf("Get(deploy-notes) 应 ErrNotFound，得到 %v", err)
+	}
+	// 按版本更新变体身份同样视为不存在（不得静默改写 Deploy-Notes）。
+	err = st.Put(ctx, &wiki.Page{Slug: "deploy-notes", Body: "以小写身份改写的内容", Version: 1})
+	if !errors.Is(err, wiki.ErrNotFound) {
+		t.Fatalf("Put(deploy-notes, v1) 应 ErrNotFound，得到 %v", err)
+	}
+	// Delete 变体不得删除 Deploy-Notes。
+	if err := st.Delete(ctx, "deploy-notes", 0); !errors.Is(err, wiki.ErrNotFound) {
+		t.Fatalf("Delete(deploy-notes) 应 ErrNotFound，得到 %v", err)
+	}
+
+	// 新建撞名变体：折叠文件系统上拒绝（不静默覆盖）；敏感文件系统上可独立建页。
+	err = st.Put(ctx, &wiki.Page{Slug: "deploy-notes", Body: "以小写身份改写的内容"})
+	if insensitive {
+		if !errors.Is(err, wiki.ErrInvalidSlug) {
+			t.Fatalf("大小写不敏感 FS 上新建撞名 slug 应 ErrInvalidSlug，得到 %v", err)
+		}
+	} else if err != nil {
+		t.Fatalf("大小写敏感 FS 上独立页面应可创建: %v", err)
+	}
+
+	after, err := st.Get(ctx, "Deploy-Notes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Body != "大写身份的正文" || after.Version != 1 {
+		t.Fatalf("大写身份页被改写: body=%q version=%d", after.Body, after.Version)
+	}
+	pages, err := st.List(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := 2
+	if insensitive {
+		want = 1
+	}
+	if len(pages) != want {
+		t.Fatalf("List 页数=%d，期望 %d: %+v", len(pages), want, pages)
+	}
+}
