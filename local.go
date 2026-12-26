@@ -303,6 +303,8 @@ type scanOutcome struct {
 // （权限收紧/挂载半故障）时整棵树读不到，静默换入空索引 = 知识库"消失"且无信号。
 // 记录读取错误：全部读失败时保留旧索引（与根目录缺失同策略），部分失败告警后照常换入。
 // ctx 在条目间检查（oagentkit/rag#133）：取消/超时中止遍历并置 aborted，结果不换入。
+// 非常规文件（FIFO/socket/设备）跳过不读（oagentkit/rag#214）：os.ReadFile 对
+// FIFO 按 POSIX 阻塞到出现写者且不感知 ctx，交给它会让扫描永久挂起。
 func (l *Local) scanMarkdown(ctx context.Context) scanOutcome {
 	out := scanOutcome{df: map[string]int{}}
 	_ = filepath.WalkDir(l.dir, func(path string, d os.DirEntry, err error) error {
@@ -319,6 +321,19 @@ func (l *Local) scanMarkdown(ctx context.Context) scanOutcome {
 		}
 		if d.IsDir() || !strings.HasSuffix(path, ".md") {
 			return nil
+		}
+		// 非常规文件（FIFO/socket/设备）跳过，不交给 os.ReadFile（oagentkit/rag#214）：
+		// ReadFile 对 FIFO 按 POSIX 阻塞到出现写者且不感知 ctx——目录里一个
+		// *.md 命名管道就让 NewLocal 构造期永久挂起，自动重扫的 ctx 取消承诺
+		// 也随之失效。符号链接解引用后仍指向常规文件才读（保持软链接文档可索引）。
+		if !d.Type().IsRegular() {
+			if d.Type()&os.ModeSymlink == 0 {
+				return nil
+			}
+			fi, serr := os.Stat(path)
+			if serr != nil || !fi.Mode().IsRegular() {
+				return nil
+			}
 		}
 		data, err := os.ReadFile(path)
 		if err != nil {
