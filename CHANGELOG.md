@@ -2,6 +2,94 @@
 
 > 本文件由 `matrix-tools/scripts/gen_changelogs.py` 从 git 历史生成，按 tag 切段、取每段内的 conventional commit 渲染。
 
+## [v0.14.1] — 2026-12-26
+
+### 修复(fsstore)：大小写不敏感文件系统上按目录项原名判定 slug 身份（rag#215）
+
+- New 探测目录所在文件系统是否大小写不敏感（建临时文件后用全大写名 stat）。
+- 折叠文件系统上 readPageLocked 按目录项原名逐字节判定身份：Get/Delete/
+  按版本更新大小写变体返回 ErrNotFound，不再读到并静默改写另一 slug 的页面。
+- Put 新建时若与已有文件仅大小写不同，拒绝写入（ErrInvalidSlug），不静默
+  覆盖另一身份页面；List 的 slug 取自目录项原名，不做多余精确检查。
+- 包文档与 wiki.ValidateSlug godoc 写明 slug 身份按大小写敏感判定。
+- 回归测试：Get/Put(v1)/Delete 大小写变体均 ErrNotFound，原页正文/版本不被
+  改写，新建撞名变体按 FS 敏感性分别断言 ErrInvalidSlug / 独立建页。
+
+### 修复(local)：扫描跳过 FIFO 等非常规文件，避免 ReadFile 永久阻塞（rag#214）
+
+- scanMarkdown 在 os.ReadFile 前判常规文件（d.Type().IsRegular()）：FIFO/
+  socket/设备文件一律跳过——os.ReadFile 对 FIFO 按 POSIX 阻塞到出现写者且
+  不感知 ctx，此前知识库目录里一个 *.md 命名管道就让 NewLocal 构造期永久
+  挂起，自动重扫路径的 ctx 取消承诺（rag#133）也随之失效。
+- 符号链接解引用（os.Stat）后仍指向常规文件才读，保持软链接文档可索引；
+  指向 FIFO 的软链接同样跳过。
+- 回归测试（unix）：含正常 md + FIFO + 指向 FIFO 的软链接的目录 NewLocal
+  不挂起且只索引 ok.md；指向常规 md 的软链接照常索引。
+
+### 修复(ontology)：Validate 对 NaN 置信度报 KindInvalidConfidence（rag#213）
+
+- checkTriples 的置信度判据改为 !(c >= 0 && c <= 1)：此前 c<0 || c>1 对
+  NaN 双假，NaN 置信度（LLM 解析/零值除法下游产物）被 fail-open 静默放行，
+  带着「合法置信度」一路进存储。NaN 不在 [0,1]，按契约产出
+  KindInvalidConfidence。
+- 回归测试：置信度用例补 NaN、±Inf（-0.1/1.5 保持覆盖）。
+
+### 修复(local)：纯空白行不再清掉携带尾状态，消除幻影块（rag#212）
+
+- appendLine 的「新内容」判据从 line != "" 改为 strings.TrimSpace(line) != ""：
+  块文本落盘形态是 TrimSpace(join(cur, "\n"))，纯空白行（" "、"\t"）与空行
+  同属对块文本零贡献，不得把 curIsCarry/carryTail 清掉——此前长度切块边界后
+  跟「空白行+标题」或「空白行+EOF」时，母块末尾 100 rune 的逐字副本被再旋成
+  独立幻影块进索引（rag#41/#60 修复家族的残余洞）。
+- 回归测试：空白行+标题、空白行+EOF（空格/制表/多行）均不产出幻影块。
+
+### 修复(identity)：TruncateUTF8 负 maxBytes 归一为空串，不再 panic（rag#211）
+
+- maxBytes < 0 此前落到 s[:maxBytes] 触发 slice bounds panic；现与同矩阵
+  oekit/pkg/stringx.TruncBytes 的负预算口径对齐：非法上限按「全部截断」
+  处理，返回空串，godoc 写明契约。
+- 回归测试：负预算（-1/-100）与零预算均返回空串且不 panic。
+
+### 修复(local)：Retrieve 返回 Chunk.Metadata 独立快照（rag#210）
+
+- topKChunks 输出前 maps.Clone 每个 Chunk 的 Metadata：此前返回的是索引
+  内部 map 的别名，调用方改写会反向污染索引（按 file 过滤失配），并发
+  检索时还会形成 map 并发读写（data race / 运行时 fatal）。
+- Retrieve godoc 补充快照口径。
+- 回归测试：改写返回 Metadata 后过滤仍命中且索引未被污染；多 goroutine
+  并发改写返回值 + 检索在 -race 下无竞态。
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/logx v0.19.1
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/logx` | `v0.19.0` | `v0.19.1` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/pkg v0.90.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/pkg` | `v0.89.1` | `v0.90.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+
 ## [v0.14.0] — 2026-12-24
 
 ### 新增(eino)：提供 retriever.Retriever / embedding.Embedder 适配器（rag#206）
