@@ -170,7 +170,9 @@ func (v *validator) checkTriples(triples []Triple) {
 			v.add(KindMissingEvidence, t.Subject, t.Predicate, t.Object,
 				"三元组没有证据")
 		}
-		if t.Confidence < 0 || t.Confidence > 1 {
+		// 取反写法让 NaN 一并落入非法分支（oagentkit/rag#213）：NaN 与任何值
+		// 比较均为 false，此前 `< 0 || > 1` 对 NaN 双假，判据 fail-open 静默放行。
+		if !(t.Confidence >= 0 && t.Confidence <= 1) {
 			v.add(KindInvalidConfidence, t.Subject, t.Predicate, t.Object,
 				"置信度 "+strconv.FormatFloat(t.Confidence, 'g', -1, 64)+" 不在 [0,1]")
 		}

@@ -1,6 +1,7 @@
 package ontology
 
 import (
+	"math"
 	"reflect"
 	"slices"
 	"testing"
@@ -229,7 +230,9 @@ func TestValidateIncomplete(t *testing.T) {
 }
 
 func TestValidateInvalidConfidence(t *testing.T) {
-	for _, c := range []float64{-0.1, 1.5} {
+	// NaN 与任何值比较均为 false，必须由取反判据兜住（oagentkit/rag#213）；
+	// ±Inf 与越界值同属非法。
+	for _, c := range []float64{-0.1, 1.5, math.NaN(), math.Inf(1), math.Inf(-1)} {
 		triples := append(testTriples(),
 			Triple{Subject: "svc-a", Predicate: "tier", Object: "1", Evidence: "chunk-10", Confidence: c})
 		findings := Validate(testSchema(), testEntities(), triples)
