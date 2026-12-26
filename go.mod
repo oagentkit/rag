@@ -5,7 +5,7 @@ go 1.27.0
 require (
 	github.com/cloudwego/eino v0.9.24
 	github.com/milvus-io/milvus/client/v2 v2.6.5
-	github.com/oagentkit/textx v0.16.0
+	github.com/oagentkit/textx v0.17.0
 	github.com/oekit/concurrency v0.55.0
 	github.com/oekit/logx v0.19.1
 	github.com/oekit/pkg v0.90.0
