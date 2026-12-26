@@ -521,6 +521,41 @@ func TestChunkMarkdownNoPhantomCarryTailBlankLineHeadingEOF(t *testing.T) {
 	assertNoPhantomOverlapTail(t, chunks2)
 }
 
+// TestChunkMarkdownNoPhantomCarryTailWhitespaceLine 回归（oagentkit/rag#212）：
+// 长度切块边界后的纯空白行（" "、"\t"——非空字符串）对 TrimSpace 后的块文本
+// 零贡献，与空行同属「不构成新内容」——此前 appendLine 用 line != "" 判定，
+// 空白行把 curIsCarry/carryTail 清掉，后续标题边界把母块末尾 100 rune 的逐字
+// 副本再旋成幻影块。
+func TestChunkMarkdownNoPhantomCarryTailWhitespaceLine(t *testing.T) {
+	text := strings.Repeat("A", 700) + "\n \n# 乙节\n" + strings.Repeat("B", 50)
+	chunks := chunkMarkdown(text)
+	if len(chunks) != 2 {
+		t.Fatalf("应 2 块（甲节母块+乙节），得到 %d: %+v", len(chunks), chunks)
+	}
+	if chunks[1].heading != "乙节" || chunks[1].content != strings.Repeat("B", 50) {
+		t.Fatalf("乙节块不符: %+v", chunks[1])
+	}
+	assertNoPhantomOverlapTail(t, chunks)
+}
+
+// TestChunkMarkdownNoPhantomCarryTailWhitespaceLineEOF 回归（oagentkit/rag#212）：
+// EOF 变体——空白行收尾后收尾 flush 同样不得把纯携带尾落成幻影块。
+func TestChunkMarkdownNoPhantomCarryTailWhitespaceLineEOF(t *testing.T) {
+	for name, tail := range map[string]string{
+		"space": " \n",
+		"tab":   "\t\n",
+		"multi": "\n \n\t\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			chunks := chunkMarkdown(strings.Repeat("A", 700) + "\n" + tail)
+			if len(chunks) != 1 {
+				t.Fatalf("应 1 块（母块，纯携带尾丢弃），得到 %d: %+v", len(chunks), chunks)
+			}
+			assertNoPhantomOverlapTail(t, chunks)
+		})
+	}
+}
+
 // TestChunkMarkdownNoLoneFenceGarbageChunk 回归（rag#41 同根因副产物）：代码块
 // 内 maxChunkRunes 强制 flush 后紧跟围栏闭合行，不得产出 content 仅为 "```"
 // 的垃圾块（闭合围栏落在空 cur 时丢弃——围栏行无检索价值）。
