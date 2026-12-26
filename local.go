@@ -418,10 +418,11 @@ type mdChunker struct {
 	// 此状态下再遇块边界（标题/超长行/闭合围栏）不得把尾巴独立成块——
 	// 母块已逐字持有该文本，独立块是纯重复的「幻影块」（rag#41）。
 	curIsCarry bool
-	// carryTail curIsCarry 时 cur 持有的携带尾原文。空行（含 EOF 尾换行切出
-	// 的末空行）不构成新内容，curIsCarry 状态必须跨过它们存活——此前空行把
-	// 状态翻回 false 而 cur 仍只有尾，下一边界把纯尾再旋成逐字幻影块
-	// （rag#60）。flush 再按内容比对兜底：即使状态意外失守，纯尾也不落块。
+	// carryTail curIsCarry 时 cur 持有的携带尾原文。空行与纯空白行（含 EOF
+	// 尾换行切出的末空行）都不构成新内容，curIsCarry 状态必须跨过它们存活——
+	// 此前空行把状态翻回 false 而 cur 仍只有尾，下一边界把纯尾再旋成逐字
+	// 幻影块（rag#60）；空白行同理（oagentkit/rag#212）。flush 再按内容比对
+	// 兜底：即使状态意外失守，纯尾也不落块。
 	carryTail string
 }
 
@@ -629,10 +630,13 @@ func (z *mdChunker) handleOverlongFenceLine(line string, kind fenceKind) {
 func (z *mdChunker) appendLine(line string) {
 	z.cur = append(z.cur, line)
 	z.curLen += utf8.RuneCountInString(line)
-	if line != "" {
-		// 追加了新内容，cur 不再是纯携带尾。空行不算新内容（零 rune，对块
-		// 文本零贡献）——纯携带尾状态必须跨过它存活，否则长度边界与下一
-		// 边界之间隔着空行/EOF 尾换行时，纯尾又被旋成逐字幻影块（rag#60）。
+	if strings.TrimSpace(line) != "" {
+		// 追加了新内容，cur 不再是纯携带尾。空行与纯空白行（" "、"	" 等）
+		// 都不算新内容：块文本落盘形态是 TrimSpace(join(cur, "\n"))，它们对
+		// 块文本零贡献——纯携带尾状态必须跨过它们存活，否则长度边界与下一
+		// 边界之间隔着空行/空白行/EOF 尾换行时，纯尾又被旋成逐字幻影块
+		// （rag#60；空白行此前被原始 line != "" 判据当成新内容，残留于
+		// oagentkit/rag#212）。
 		z.curIsCarry = false
 		z.carryTail = ""
 	}
