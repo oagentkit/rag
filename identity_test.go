@@ -76,6 +76,15 @@ func TestTruncateUTF8(t *testing.T) {
 	if !utf8.ValidString(got) {
 		t.Fatalf("截断结果必须是合法 UTF-8: %q", got)
 	}
+	// 负预算不得 panic（rag#211）：与 stringx.TruncBytes 同口径，归一为空串。
+	for _, budget := range []int{-1, -100} {
+		if got := TruncateUTF8("中文abc", budget); got != "" {
+			t.Fatalf("负预算 %d 应返回空串: %q", budget, got)
+		}
+	}
+	if got := TruncateUTF8("abc", 0); got != "" {
+		t.Fatalf("零预算应返回空串: %q", got)
+	}
 }
 
 // TestLocalChunkIDAgreesWithSharedIdentity 本地索引路的 chunk ID 必须由根包
