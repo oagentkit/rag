@@ -82,7 +82,10 @@ func Ingest(ctx context.Context, st Store, c Compiler, src Source, opts ...Inges
 	if err := ctx.Err(); err != nil {
 		return res, err
 	}
-	if st == nil {
+	// typed-nil（接口非 nil、底层指针为 nil）与 nil 同口径拒绝：只判
+	// st == nil 会放行 typed-nil，随后 st.List 在 nil 接收者上 panic
+	// （与同包 NewIndexedStore/SyncAll 的 isNilValue 判据同源）。
+	if isNilValue(st) {
 		return res, errors.New("wiki: Store 为 nil")
 	}
 	if c == nil {
