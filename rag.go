@@ -11,6 +11,13 @@
 // 生命周期: Experimental——Embedder 扩展点为演进评审点名的替换面，conformance
 // 套件（embedtest）已随行；但未过 api-compat.md 晋级三维（无 breaking 窗口 /
 // 宿主接入 / 故障测试证据未齐），初值如实记为不承诺兼容。
+//
+// 工具面消毒纪律（oagentkit/rag#228）：知识库**可含外部摄取内容**（wiki 的
+// Source 支持 URL/文件路径/会话 ID，被爬取页面经宿主 Compiler 摄入后正文与
+// 标题原文即进入检索块）。search_knowledge 把知识块拼进 agent 提示词前必须
+// 结构化消毒——content 过 guardx/fence.EscapeUntrusted（保留正文原样，只中和
+// 行首 markdown 结构标记/注释/反引号），file/heading 单行折叠后再消毒（防
+// 内嵌换行伪造块头与编号条目）——与 tools websearch#49/#63 同一威胁模型。
 package rag
 
 import (
@@ -21,6 +28,7 @@ import (
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/components/tool/utils"
 
+	"github.com/oagentkit/guardx/fence"
 	"github.com/oagentkit/textx/textutil"
 )
 
@@ -79,6 +87,10 @@ var _ KnowledgeService = (*Noop)(nil)
 
 // buildAsTool 构建 search_knowledge eino 工具（Local 与向量后端共用——后者在
 // rag/milvus 子包内经 NewSearchTool 复用本实现，工具文案与 schema 单源）。
+//
+// 消费面消毒（oagentkit/rag#228）：检索块进模型提示词前按 websearch 同款纪律
+// 处理——content 截断后过 fence.EscapeUntrusted（内容保持性中和），file/heading
+// 过 fence.EscapeUntrustedSingleLine（折叠单行 + 中和，防内嵌换行伪造块头/条目）。
 // 返回 error 通道：InferTool 对入参结构体的反射可以因字段/标签问题失败
 // （下游包装层改了结构体即触发），panic 只留给 AsTool 接口路径——见其 doc。
 func buildAsTool(svc KnowledgeService) (tool.BaseTool, error) {
@@ -92,10 +104,13 @@ func buildAsTool(svc KnowledgeService) (tool.BaseTool, error) {
 			}
 			var b strings.Builder
 			for _, c := range chunks {
-				content := c.Content
-				content = textutil.TruncWithNote(content, toolSnippetRunes, "截断")
-				heading := c.Metadata["heading"]
-				file := c.Metadata["file"]
+				// 消毒在截断之后：EscapeUntrusted 对已截断内容逐行中和行首结构
+				// 标记/HTML 注释/反引号（内容保持性，不删改正文）；先截断避免
+				// 截断切在零宽空格实体中间。file/heading 折叠单行后再消毒：知识块
+				// 头 【file > heading】 的边界不得被元数据内嵌换行伪造（#228）。
+				content := fence.EscapeUntrusted(textutil.TruncWithNote(c.Content, toolSnippetRunes, "截断"))
+				heading := fence.EscapeUntrustedSingleLine(c.Metadata["heading"])
+				file := fence.EscapeUntrustedSingleLine(c.Metadata["file"])
 				if heading != "" {
 					fmt.Fprintf(&b, "【%s > %s】%s\n\n", file, heading, content)
 				} else {
