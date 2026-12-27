@@ -37,7 +37,7 @@ func TestMyEmbedder(t *testing.T) {
 
 **tier 2** — 集成层，依赖 tier0/tier1 + 重第三方地板。
 
-- 本仓依赖的矩阵内仓：`textx`。
+- 本仓依赖的矩阵内仓：`textx`、`guardx`。
 
 ## 本体层（`rag/ontology`）
 
