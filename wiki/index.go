@@ -2,6 +2,7 @@ package wiki
 
 import (
 	"context"
+	"reflect"
 
 	"github.com/oekit/pkg/errors"
 )
@@ -33,16 +34,31 @@ type IndexedStore struct {
 //
 // inner 为 nil 返回 nil；idx 为 nil 时退化为 inner（不索引）。
 func NewIndexedStore(inner Store, idx Indexer) Store {
-	if inner == nil {
+	if isNilValue(inner) {
 		return nil
 	}
-	if idx == nil {
+	if isNilValue(idx) {
 		return inner
 	}
 	return &IndexedStore{inner: inner, idx: idx}
 }
 
 var _ Store = (*IndexedStore)(nil)
+
+// isNilValue 接口值的 nil 判定（含包装在接口里的 typed-nil 指针）：只判
+// inner == nil / idx == nil 会放行 typed-nil，随后在其方法上 nil 解引用 panic；
+// typed-nil 与 nil 同口径（NewIndexedStore 退化/返回 nil，SyncAll 报错）。
+func isNilValue(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Interface, reflect.Func:
+		return rv.IsNil()
+	}
+	return false
+}
 
 // Get 实现 Store（委托）。
 func (s *IndexedStore) Get(ctx context.Context, slug string) (*Page, error) {
@@ -80,10 +96,10 @@ func (s *IndexedStore) Delete(ctx context.Context, slug string, expectedVersion 
 // 失败后的对账/重放。删除对账不在此列：调用方应结合后端能力（如 Milvus 的
 // Sweep）清理已不存在的页面。
 func SyncAll(ctx context.Context, st Store, idx Indexer) error {
-	if st == nil {
+	if isNilValue(st) {
 		return errors.New("wiki: SyncAll 需要非 nil Store")
 	}
-	if idx == nil {
+	if isNilValue(idx) {
 		return errors.New("wiki: SyncAll 需要非 nil Indexer")
 	}
 	pages, err := st.List(ctx)
