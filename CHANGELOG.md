@@ -2,6 +2,79 @@
 
 > 本文件由 `matrix-tools/scripts/gen_changelogs.py` 从 git 历史生成，按 tag 切段、取每段内的 conventional commit 渲染。
 
+## [v0.14.3] — 2026-12-28
+
+### 修复(milvus)：NewStore 用 isNilEmbedder 拦截 typed-nil Embedder——构造期返回 error 不再 Dim() panic（#239）
+
+NewStore 文档承诺 embedder 为 nil 返回 error（rag#34），但只判
+embedder == nil；typed-nil（接口非 nil、底层 nil 指针）绕过拒绝，随后
+embedder.Dim() 在 nil 接收者上 panic。根包 NewHybrid 已按同判据拒绝
+typed-nil 并注明「对齐 milvus.NewStore」，本提交补齐 milvus 侧
+isNilEmbedder（reflect 判 typed-nil）并补回归测试。
+
+### 修复(wiki)：Ingest 复用 isNilValue 拦截 typed-nil Store——不再在 st.List 上 panic（#237）
+
+Ingest 对 Store 接口只判 st == nil；typed-nil（接口非 nil、底层 nil
+指针）绕过拒绝，随后 st.List(ctx) 在 nil 接收者上 panic。同包
+wiki/index.go 已在 NewIndexedStore/SyncAll 收口 isNilValue（rag#232），
+本提交把同一判据补到 Ingest 并补回归测试（typed-nil Store 返回 error）。
+Compiler 是函数类型无 typed-nil 形态，保持 c == nil 不变。
+
+### 修复(wiki)：NewIndexedStore/SyncAll 的 typed-nil Store/Indexer 判据收口
+
+只判 inner == nil / idx == nil 放行 typed-nil：parse IndexedStore 后在
+inner.Get/Put 或 idx.Index/DeleteFile 上 nil 解引用 panic。补 isNilValue，
+typed-nil 与 nil 同口径（NewIndexedStore 退化/返回 nil，SyncAll 报错）。
+Closes #232
+
+- 杂务(deps)：依赖地板追到最新——github.com/oagentkit/guardx v0.34.6
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oagentkit/guardx` | `v0.34.4` | `v0.34.6` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/pkg v0.93.1
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/pkg` | `v0.93.0` | `v0.93.1` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+- 杂务(deps)：依赖地板追到最新——github.com/oagentkit/guardx v0.34.4
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oagentkit/guardx` | `v0.34.2` | `v0.34.4` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+
+- 文档(readme)：依赖清单补 guardx（rag#228 buildAsTool 新增 fence 消毒依赖）
+
 ## [v0.14.2] — 2026-12-27
 
 ### 修复(tool)：search_knowledge 工具面按 websearch 纪律消毒知识块（#228）
