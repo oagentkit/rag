@@ -2,6 +2,77 @@
 
 > 本文件由 `matrix-tools/scripts/gen_changelogs.py` 从 git 历史生成，按 tag 切段、取每段内的 conventional commit 渲染。
 
+## [v0.14.2] — 2026-12-27
+
+### 修复(tool)：search_knowledge 工具面按 websearch 纪律消毒知识块（#228）
+
+根因：buildAsTool 把检索块格式化为 【file > heading】content 后经
+searchOut.Results 直交模型，content/heading/file 三字段零消毒——知识库
+可含外部摄取内容（wiki 的 URL Source 经宿主 Compiler 摄入），正文内嵌
+换行/行首列表标记/标题/引用/HTML 注释即可伪造块头、编号条目与伪指令。
+修法（对齐 tools websearch#49/#63 同一消费面纪律）：
+- content 截断（TruncWithNote）后过 guardx/fence.EscapeUntrusted：逐行中和
+  行首 markdown 结构标记/注释/反引号/CR 行终止符，正文文字承重保留；
+- file/heading 过 guardx/fence.EscapeUntrustedSingleLine（折叠单行+消毒），
+  防元数据内嵌换行越出块头伪造条目；
+- 包文档写明外部摄取的威胁模型与消毒义务；AGENTS.md 依赖矩阵补 guardx。
+回归：issue228_test.go TestSearchKnowledgeSanitizesInjectedContent_Issue228、
+TestSearchKnowledgeFoldsMetadataSingleLine_Issue228、
+TestSearchKnowledgeEmptyHeadingAndTruncation_Issue228、
+TestLocalAsToolSanitizesInjectedMarkdown_Issue228（公开 API 端到端）。
+
+- 杂务(deps)：依赖地板追到最新——concurrency v0.55.3 / logx v0.19.2 / pkg v0.93.0
+
+由 bump_dep_floors 施作（矩阵地板跑步机例行追平）。只改 go.mod / go.sum。
+
+- 杂务(deps)：依赖地板追到最新——github.com/oagentkit/textx v0.17.1
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oagentkit/textx` | `v0.17.0` | `v0.17.1` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.55.2
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/concurrency` | `v0.55.1` | `v0.55.2` |
+| `github.com/oekit/pkg` | `v0.91.0` | `v0.92.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.55.1
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/concurrency` | `v0.55.0` | `v0.55.1` |
+| `github.com/oekit/pkg` | `v0.90.0` | `v0.91.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+
 ## [v0.14.1] — 2026-12-26
 
 ### 修复(fsstore)：大小写不敏感文件系统上按目录项原名判定 slug 身份（rag#215）
