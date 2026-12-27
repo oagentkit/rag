@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -127,11 +128,11 @@ func (c Config) withDefaults(dim int) Config {
 	return c
 }
 
-// NewStore 创建 Milvus 向量检索后端。embedder 为 nil 返回 error
-// （rag#34：此前直接 embedder.Dim() 构造期 nil 解引用 panic，且 doc 未声明——
-// 包内其他构造面均返回 error，本构造器对齐）。
+// NewStore 创建 Milvus 向量检索后端。embedder 为 nil（含 typed-nil，接口非
+// nil、底层指针为 nil）返回 error（rag#34：此前直接 embedder.Dim() 构造期
+// nil 解引用 panic，且 doc 未声明——包内其他构造面均返回 error，本构造器对齐）。
 func NewStore(ctx context.Context, cfg Config, embedder rag.Embedder) (*Store, error) {
-	if embedder == nil {
+	if isNilEmbedder(embedder) {
 		return nil, errors.New("milvus: embedder 不能为空")
 	}
 	cfg = cfg.withDefaults(embedder.Dim())
@@ -150,6 +151,21 @@ func NewStore(ctx context.Context, cfg Config, embedder rag.Embedder) (*Store, e
 	}
 
 	return s, nil
+}
+
+// isNilEmbedder 判空含 typed-nil（接口非 nil、底层指针为 nil）：只判
+// embedder == nil 会放行 typed-nil，随后 embedder.Dim() 在 nil 接收者上
+// panic（判据与根包 rag.isNilKnowledgeService / wiki.isNilValue 同形）。
+func isNilEmbedder(e rag.Embedder) bool {
+	if e == nil {
+		return true
+	}
+	rv := reflect.ValueOf(e)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Interface, reflect.Func:
+		return rv.IsNil()
+	}
+	return false
 }
 
 // ensureCollection 确保集合存在，不存在则创建。
