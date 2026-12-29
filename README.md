@@ -21,6 +21,19 @@ go get github.com/oagentkit/rag
 > 拖进二进制；要用向量后端才 `import github.com/oagentkit/rag/milvus`。
 > 这条性质由 `make dep-guard`（`go list -deps` 判据）机器守住。
 
+## Local 知识库扫描上限
+
+`rag.NewLocal(dir, opts...)` 扫描语料目录时按不可信输入 fail-closed 封顶（oagentkit/rag#248）：
+
+| 上限 | 默认值 | 选项 |
+|---|---|---|
+| 单文件字节 | 8 MiB（`DefaultLocalMaxFileBytes`） | `WithMaxFileBytes` |
+| 单轮语料总字节 | 64 MiB（`DefaultLocalMaxTotalBytes`） | `WithMaxTotalBytes` |
+| 单轮入索引文件数 | 10 000（`DefaultLocalMaxFiles`） | `WithMaxFiles` |
+
+超过上限的 `*.md` 在 `os.ReadFile` 前按 stat 大小跳过，不中止整体索引，并打 Warn 级告警
+（`rescan_file_too_large` / `rescan_total_bytes_exceeded` / `rescan_file_limit_exceeded`）。
+
 ## 如何验证你的 Embedder 合规
 
 三行接入（`import "github.com/oagentkit/rag/embedtest"`；`New` 出被测实现、

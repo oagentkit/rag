@@ -39,6 +39,20 @@ const (
 	maxChunkRunes    = 4000 // 块硬上限：粘贴 base64/超长日志、未闭合代码块保护 Milvus VarChar 65535 字节
 )
 
+// Local 扫描上限默认值（oagentkit/rag#248）：语料目录内容视为不可信输入
+// （用户上传/远端同步/agent 写坏的文档），与 textx/codeintel 同口径 fail-closed
+// 跳过并告警，避免单个超大文件或超大语料把长驻进程内存线性打爆。
+const (
+	// DefaultLocalMaxFileBytes 单文件字节上限默认值（8 MiB，对齐 textx/codeintel
+	// maxFileBytes）：分块/分词瞬时放大 ~11.5x，8 MiB 文件峰值约 ~92 MiB。
+	DefaultLocalMaxFileBytes int64 = 8 << 20
+	// DefaultLocalMaxTotalBytes 单轮扫描成功读入的语料总字节上限默认值（64 MiB）：
+	// 按 ~2.2x 驻留放大，索引内存峰值封顶约 ~140 MiB。
+	DefaultLocalMaxTotalBytes int64 = 64 << 20
+	// DefaultLocalMaxFiles 单轮扫描入索引文件数上限默认值（防大量小文件叠加）。
+	DefaultLocalMaxFiles = 10_000
+)
+
 type indexedChunk struct {
 	chunk     Chunk
 	tokenFreq map[string]int
@@ -47,6 +61,11 @@ type indexedChunk struct {
 // Local 本地文件知识库（启动扫描 + 过期重扫）。
 type Local struct {
 	dir string
+	// 扫描上限（oagentkit/rag#248）：构造期由 LocalOption 结算；零值形态
+	// 兜底默认值（见 scanMarkdown）。
+	maxFileBytes  int64
+	maxTotalBytes int64
+	maxFiles      int
 
 	mu        sync.Mutex
 	index     []indexedChunk
@@ -60,8 +79,57 @@ type Local struct {
 	scanning bool // 重扫进行中（并发过期触发的重扫收敛为单份）
 }
 
+// LocalOption 配置 Local 构造期行为（oagentkit/rag#248）。
+// 命名遵循矩阵纪律：不使用裸 Option，统一 XxxOption。nil 选项忽略。
+type LocalOption func(*localConfig)
+
+// localConfig Local 构造期可变状态（先填默认值再逐个应用 option）。
+type localConfig struct {
+	maxFileBytes  int64
+	maxTotalBytes int64
+	maxFiles      int
+}
+
+// WithMaxFileBytes 覆盖单文件字节上限（默认 DefaultLocalMaxFileBytes = 8 MiB）。
+// 超过上限的 *.md 在 os.ReadFile 前按 stat 大小 fail-closed 跳过并告警，
+// 不中止整体扫描；n <= 0 视为未设置（沿用默认值，不会关闭上限）。
+func WithMaxFileBytes(n int64) LocalOption {
+	return func(cfg *localConfig) {
+		if n <= 0 {
+			return
+		}
+		cfg.maxFileBytes = n
+	}
+}
+
+// WithMaxTotalBytes 覆盖单轮扫描成功读入的语料总字节上限
+// （默认 DefaultLocalMaxTotalBytes = 64 MiB）。加入下一文件将越过上限时跳过
+// 该文件并告警，已入索引部分照常生效；n <= 0 视为未设置（不会关闭上限）。
+func WithMaxTotalBytes(n int64) LocalOption {
+	return func(cfg *localConfig) {
+		if n <= 0 {
+			return
+		}
+		cfg.maxTotalBytes = n
+	}
+}
+
+// WithMaxFiles 覆盖单轮扫描入索引文件数上限（默认 DefaultLocalMaxFiles = 10_000）。
+// 达上限后其余 *.md 跳过并计数/告警，已入索引部分照常生效；n <= 0 视为未设置。
+func WithMaxFiles(n int) LocalOption {
+	return func(cfg *localConfig) {
+		if n <= 0 {
+			return
+		}
+		cfg.maxFiles = n
+	}
+}
+
 // NewLocal 构造并立即扫描。dir 不存在时返回错误。
-func NewLocal(dir string) (*Local, error) {
+//
+// opts 为可选扫描上限（见 LocalOption）：不传时使用默认值——
+// 单文件 8 MiB、单轮语料总量 64 MiB、文件数 10_000（oagentkit/rag#248）。
+func NewLocal(dir string, opts ...LocalOption) (*Local, error) {
 	fi, err := os.Stat(dir)
 	if err != nil {
 		return nil, err
@@ -69,7 +137,22 @@ func NewLocal(dir string) (*Local, error) {
 	if !fi.IsDir() {
 		return nil, fmt.Errorf("rag: %s 不是目录", dir)
 	}
-	l := &Local{dir: dir}
+	cfg := localConfig{
+		maxFileBytes:  DefaultLocalMaxFileBytes,
+		maxTotalBytes: DefaultLocalMaxTotalBytes,
+		maxFiles:      DefaultLocalMaxFiles,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	l := &Local{
+		dir:           dir,
+		maxFileBytes:  cfg.maxFileBytes,
+		maxTotalBytes: cfg.maxTotalBytes,
+		maxFiles:      cfg.maxFiles,
+	}
 	l.Rescan()
 	return l, nil
 }
@@ -295,7 +378,13 @@ type scanOutcome struct {
 	readFailed int   // ReadFile 失败文件数
 	readOK     int   // ReadFile 成功文件数（区分"全部读失败"与"读到空文件"）
 	readErr    error // 首个 ReadFile 错误（聚合告警用）
-	aborted    bool  // ctx 取消/超时中止
+	// 上限跳过统计（oagentkit/rag#248）：超限跳过不中止整体索引，但必须
+	// 可观测（计数 + Warn 告警），避免静默半截索引。
+	skippedFileTooLarge int   // 单文件字节 > maxFileBytes 跳过数
+	skippedOverTotal    int   // 加入后语料总量 > maxTotalBytes 跳过数
+	skippedOverFiles    int   // 文件数达 maxFiles 后跳过数
+	totalBytes          int64 // 成功读入的语料总字节
+	aborted             bool  // ctx 取消/超时中止
 }
 
 // scanMarkdown 遍历目录构建分块索引与文档频率表。
@@ -307,6 +396,18 @@ type scanOutcome struct {
 // FIFO 按 POSIX 阻塞到出现写者且不感知 ctx，交给它会让扫描永久挂起。
 func (l *Local) scanMarkdown(ctx context.Context) scanOutcome {
 	out := scanOutcome{df: map[string]int{}}
+	maxFileBytes := l.maxFileBytes
+	if maxFileBytes <= 0 {
+		maxFileBytes = DefaultLocalMaxFileBytes
+	}
+	maxTotalBytes := l.maxTotalBytes
+	if maxTotalBytes <= 0 {
+		maxTotalBytes = DefaultLocalMaxTotalBytes
+	}
+	maxFiles := l.maxFiles
+	if maxFiles <= 0 {
+		maxFiles = DefaultLocalMaxFiles
+	}
 	_ = filepath.WalkDir(l.dir, func(path string, d os.DirEntry, err error) error {
 		if cerr := ctx.Err(); cerr != nil {
 			out.aborted = true
@@ -326,6 +427,7 @@ func (l *Local) scanMarkdown(ctx context.Context) scanOutcome {
 		// ReadFile 对 FIFO 按 POSIX 阻塞到出现写者且不感知 ctx——目录里一个
 		// *.md 命名管道就让 NewLocal 构造期永久挂起，自动重扫的 ctx 取消承诺
 		// 也随之失效。符号链接解引用后仍指向常规文件才读（保持软链接文档可索引）。
+		var size int64
 		if !d.Type().IsRegular() {
 			if d.Type()&os.ModeSymlink == 0 {
 				return nil
@@ -334,6 +436,45 @@ func (l *Local) scanMarkdown(ctx context.Context) scanOutcome {
 			if serr != nil || !fi.Mode().IsRegular() {
 				return nil
 			}
+			size = fi.Size()
+		} else {
+			fi, ierr := d.Info()
+			if ierr != nil {
+				// stat 失败 fail-closed 跳过并计入读失败（与 ReadFile 失败同口径）
+				out.readFailed++
+				if out.readErr == nil {
+					out.readErr = ierr
+				}
+				ragLog.Warn("agentkit.rag.rescan_read_error", "path", path, logx.ErrKey, ierr.Error())
+				return nil
+			}
+			size = fi.Size()
+		}
+		// 上限守卫（oagentkit/rag#248）：os.ReadFile 前按 stat 大小 fail-closed
+		// 跳过（对齐 textx/codeintel）——单个超大 *.md 整读入内存并分块/分词
+		// （瞬时放大 ~11.5x、驻留 ~2.2x）即可把进程内存随语料线性打爆。超限
+		// 不中止整体索引，但计入 scanOutcome 并打同 entry 级告警。
+		if size > maxFileBytes {
+			out.skippedFileTooLarge++
+			ragLog.Warn("agentkit.rag.rescan_file_too_large",
+				"path", path, "size", size, "max_bytes", maxFileBytes)
+			return nil
+		}
+		if out.readOK >= maxFiles {
+			out.skippedOverFiles++
+			if out.skippedOverFiles == 1 {
+				ragLog.Warn("agentkit.rag.rescan_file_limit_exceeded",
+					"path", path, "max_files", maxFiles)
+			}
+			return nil
+		}
+		if out.totalBytes+size > maxTotalBytes {
+			out.skippedOverTotal++
+			if out.skippedOverTotal == 1 {
+				ragLog.Warn("agentkit.rag.rescan_total_bytes_exceeded",
+					"path", path, "size", size, "total_bytes", out.totalBytes, "max_bytes", maxTotalBytes)
+			}
+			return nil
 		}
 		data, err := os.ReadFile(path)
 		if err != nil {
@@ -352,6 +493,7 @@ func (l *Local) scanMarkdown(ctx context.Context) scanOutcome {
 			return nil
 		}
 		out.readOK++
+		out.totalBytes += int64(len(data))
 		rel, _ := filepath.Rel(l.dir, path)
 		indexMarkdownFile(rel, string(data), &out.index, out.df)
 		return nil
