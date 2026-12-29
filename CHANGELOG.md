@@ -2,6 +2,10 @@
 
 > 本文件由 `matrix-tools/scripts/gen_changelogs.py` 从 git 历史生成，按 tag 切段、取每段内的 conventional commit 渲染。
 
+## [v0.14.6] — 2026-12-29
+
+- 杂务(deps)：bump guardx floor to v0.34.10
+
 ## [v0.14.5] — 2026-12-29
 
 ### 修复(local)：为本地知识库扫描增加单文件/总量/文件数上限
