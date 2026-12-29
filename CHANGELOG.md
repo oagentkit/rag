@@ -2,6 +2,38 @@
 
 > 本文件由 `matrix-tools/scripts/gen_changelogs.py` 从 git 历史生成，按 tag 切段、取每段内的 conventional commit 渲染。
 
+## [v0.14.5] — 2026-12-29
+
+### 修复(local)：为本地知识库扫描增加单文件/总量/文件数上限
+
+- NewLocal 新增可变 LocalOption：WithMaxFileBytes（默认 8 MiB）、
+  WithMaxTotalBytes（默认 64 MiB）、WithMaxFiles（默认 10_000），
+  非正选项视为未设置沿用默认值，不传选项保持既有调用兼容。
+- scanMarkdown 在 os.ReadFile 前按 stat 大小 fail-closed 跳过超限文件
+  （对齐 textx/codeintel），超限不中止整体索引；计数进 scanOutcome
+  并打 Warn 级告警（rescan_file_too_large / rescan_total_bytes_exceeded /
+  rescan_file_limit_exceeded）。
+- 回归用例：默认 8 MiB 上限行为（旧实现读入并切出 2098 块判红）、
+  小 cap 选项覆盖单文件/总量/文件数三类上限与默认值归一化。
+- README 补充 Local 扫描上限与选项说明。
+Refs #248
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.55.6
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/concurrency` | `v0.55.5` | `v0.55.6` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+
 ## [v0.14.4] — 2026-12-29
 
 ### 修复(ontology)：FieldTypeNumber 只认有限十进制数字，拒绝 NaN/±Inf 与下划线字面量
