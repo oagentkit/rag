@@ -6,7 +6,8 @@ import "strings"
 const (
 	// FieldTypeString 字符串字段。
 	FieldTypeString = "string"
-	// FieldTypeNumber 数值字段。
+	// FieldTypeNumber 数值字段。取值须为有限十进制数字：接受正负号、小数与
+	// 科学计数法；拒绝 NaN/±Inf 与下划线数字字面量（如 "1_000"）。
 	FieldTypeNumber = "number"
 	// FieldTypeBool 布尔字段。
 	FieldTypeBool = "bool"

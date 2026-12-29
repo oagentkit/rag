@@ -193,6 +193,59 @@ func TestValidateInvalidValue(t *testing.T) {
 	}
 }
 
+func TestValidateNumberFieldValue(t *testing.T) {
+	// FieldTypeNumber 只接受有限十进制数字（oagentkit/rag#245）：
+	// strconv.ParseFloat 会放行 NaN/±Inf 与 Go 下划线字面量（1_000），
+	// 这些形态在 JSON/算术/排序消费方都是非法值，必须在判据面拒绝。
+	// 合法形态保留正负号、小数与科学计数法。
+	cases := []struct {
+		object      string
+		wantInvalid bool
+	}{
+		// 旧实现错误放行的形态。
+		{object: "NaN", wantInvalid: true},
+		{object: "nan", wantInvalid: true},
+		{object: "Inf", wantInvalid: true},
+		{object: "+Inf", wantInvalid: true},
+		{object: "-Inf", wantInvalid: true},
+		{object: "infinity", wantInvalid: true},
+		{object: "-Infinity", wantInvalid: true},
+		{object: "1_000", wantInvalid: true},
+		{object: "1_0.5", wantInvalid: true},
+		// 既有非法形态。
+		{object: "abc", wantInvalid: true},
+		{object: "0x10", wantInvalid: true},
+		{object: "1e999", wantInvalid: true},
+		{object: "12 34", wantInvalid: true},
+		// 合法形态。
+		{object: "0", wantInvalid: false},
+		{object: "42", wantInvalid: false},
+		{object: "-1", wantInvalid: false},
+		{object: "+1", wantInvalid: false},
+		{object: "1.5", wantInvalid: false},
+		{object: "-0.25", wantInvalid: false},
+		{object: ".5", wantInvalid: false},
+		{object: "1.", wantInvalid: false},
+		{object: "1e3", wantInvalid: false},
+		{object: "1E-3", wantInvalid: false},
+		{object: "-1.5e+10", wantInvalid: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.object, func(t *testing.T) {
+			triples := append(testTriples(),
+				Triple{Subject: "svc-a", Predicate: "tier", Object: tc.object, Evidence: "chunk-12", Confidence: 0.5})
+			findings := Validate(testSchema(), testEntities(), triples)
+			got := countKind(findings, KindInvalidValue)
+			if tc.wantInvalid && got != 1 {
+				t.Fatalf("数值取值 %q 的非法结论 %d 条，期望 1：%+v", tc.object, got, findings)
+			}
+			if !tc.wantInvalid && got != 0 {
+				t.Fatalf("合法数值 %q 得到 %d 条非法结论，期望 0：%+v", tc.object, got, findings)
+			}
+		})
+	}
+}
+
 func TestValidateIncomplete(t *testing.T) {
 	cases := []struct {
 		name     string

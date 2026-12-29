@@ -2,6 +2,7 @@ package ontology
 
 import (
 	"cmp"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -211,7 +212,7 @@ func (v *validator) checkPredicate(t Triple) {
 func (v *validator) checkValue(t Triple, f Field) {
 	switch f.Type {
 	case FieldTypeNumber:
-		if _, err := strconv.ParseFloat(t.Object, 64); err != nil {
+		if !isFiniteDecimal(t.Object) {
 			v.add(KindInvalidValue, t.Subject, t.Predicate, t.Object,
 				"数值字段取值 "+t.Object+" 不是合法数值")
 		}
@@ -235,6 +236,19 @@ func (v *validator) checkValue(t Triple, f Field) {
 				"引用目标类型 "+ref.Type+" 与声明的 "+target+" 不符")
 		}
 	}
+}
+
+// isFiniteDecimal 报告 s 是否为有限十进制数字串：接受正负号、小数与科学计数法。
+//
+// strconv.ParseFloat 会放行 "NaN"/"Inf"/"-Inf" 等非有限值，以及 Go 下划线
+// 数字字面量（如 "1_000"）；两者在 JSON/算术/排序消费方都是非法值
+// （oagentkit/rag#245），故在此显式拒绝，只认有限十进制数字。
+func isFiniteDecimal(s string) bool {
+	if strings.ContainsRune(s, '_') {
+		return false
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	return err == nil && !math.IsNaN(v) && !math.IsInf(v, 0)
 }
 
 // checkConflicts 报矛盾候选：同一主体+谓词指向多个客体。
