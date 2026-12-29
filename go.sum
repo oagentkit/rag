@@ -173,8 +173,8 @@ github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 h1:C3w9PqII01/Oq
 github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822/go.mod h1:+n7T8mK8HuQTcFwEeznm/DIxMOiR9yIdICNftLE1DvQ=
 github.com/nikolalohinski/gonja v1.5.3 h1:GsA+EEaZDZPGJ8JtpeGN78jidhOlxeJROpqMT9fTj9c=
 github.com/nikolalohinski/gonja v1.5.3/go.mod h1:RmjwxNiXAEqcq1HeK5SSMmqFJvKOfTfXhkJv6YBtPa4=
-github.com/oagentkit/guardx v0.34.10 h1:gA/42so5LZuwvKIOtpy7nZmNVbwDt0PdtWK1F1XH3VE=
-github.com/oagentkit/guardx v0.34.10/go.mod h1:dsxVvrNWEv+A8tqjjFQssH5r6UH2SO4JrKcCjrc5CO8=
+github.com/oagentkit/guardx v0.34.11 h1:hFgd9HSDeuik4GqPux7TefvpsP6WVPMW4RrrI38tf1E=
+github.com/oagentkit/guardx v0.34.11/go.mod h1:dsxVvrNWEv+A8tqjjFQssH5r6UH2SO4JrKcCjrc5CO8=
 github.com/oagentkit/textx v0.18.0 h1:GNgf7aXb0n/zTlRcEWH5RGBnCHZhh4GiI5Ug/VlIpTA=
 github.com/oagentkit/textx v0.18.0/go.mod h1:dnnUmii7ylJXN5KCofQPBPjxiwoqJEhIszwI4hQWobM=
 github.com/oekit/concurrency v0.55.6 h1:36E1lg5Fjg2ym3AG9FQDEraZQaxW07VYslTF1y7LZaw=
