@@ -7,7 +7,7 @@ require (
 	github.com/milvus-io/milvus/client/v2 v2.6.5
 	github.com/oagentkit/guardx v0.34.9
 	github.com/oagentkit/textx v0.18.0
-	github.com/oekit/concurrency v0.55.5
+	github.com/oekit/concurrency v0.55.6
 	github.com/oekit/logx v0.20.0
 	github.com/oekit/pkg v0.94.0
 	google.golang.org/grpc v1.86.0
