@@ -2,6 +2,39 @@
 
 > 本文件由 `matrix-tools/scripts/gen_changelogs.py` 从 git 历史生成，按 tag 切段、取每段内的 conventional commit 渲染。
 
+## [v0.14.4] — 2026-12-29
+
+### 修复(ontology)：FieldTypeNumber 只认有限十进制数字，拒绝 NaN/±Inf 与下划线字面量
+
+strconv.ParseFloat 会放行 NaN/Inf/-Inf 以及 Go 下划线数字字面量（1_000），
+此前 checkValue 只判 err，这些形态全部静默通过数值校验，后续 JSON/算术/排序
+消费方拿到非法值无信号（oagentkit/rag#245）。
+- 新增 isFiniteDecimal：拒绝含下划线的串与非有限值（NaN/±Inf），保留正负号、
+  小数与科学计数法；ParseFloat 溢出（如 1e999）仍按 err 拒绝
+- 表驱动回归覆盖旧实现错误放行的全部形态与合法形态
+- FieldTypeNumber godoc 明确取值口径
+Refs #245
+
+- 杂务(deps)：依赖地板追到最新——github.com/oagentkit/guardx v0.34.9
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oagentkit/guardx` | `v0.34.6` | `v0.34.9` |
+| `github.com/oagentkit/textx` | `v0.17.1` | `v0.18.0` |
+| `github.com/oekit/concurrency` | `v0.55.4` | `v0.55.5` |
+| `github.com/oekit/logx` | `v0.19.3` | `v0.20.0` |
+| `github.com/oekit/pkg` | `v0.93.2` | `v0.94.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+
 ## [v0.14.3] — 2026-12-28
 
 ### 修复(milvus)：NewStore 用 isNilEmbedder 拦截 typed-nil Embedder——构造期返回 error 不再 Dim() panic（#239）
