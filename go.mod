@@ -6,10 +6,10 @@ require (
 	github.com/cloudwego/eino v0.9.24
 	github.com/milvus-io/milvus/client/v2 v2.6.5
 	github.com/oagentkit/guardx v0.34.15
-	github.com/oagentkit/textx v0.18.1
-	github.com/oekit/concurrency v0.55.7
-	github.com/oekit/logx v0.20.1
-	github.com/oekit/pkg v0.94.3
+	github.com/oagentkit/textx v0.18.2
+	github.com/oekit/concurrency v0.55.8
+	github.com/oekit/logx v0.20.2
+	github.com/oekit/pkg v0.94.4
 	google.golang.org/grpc v1.86.0
 	gopkg.in/yaml.v3 v3.0.1
 )
