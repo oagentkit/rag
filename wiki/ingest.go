@@ -77,6 +77,11 @@ const ingestPutAttempts = 5
 //
 // Ingest 不是跨页事务：某页写失败会中止并返回错误，此前已写成功的页面保留
 // （单页写本身是原子的；重放幂等，宿主可安全重试整个 Ingest）。
+//
+// 索引补齐（rag#262）：Store 是 *IndexedStore 且某页此前索引同步失败时，
+// 重放命中「内容未变」不会写库，但会先把该页的待同步索引推完再报成功；索引
+// 仍不可用则返回错误（不再「幂等吞错」）。其他页的待补索引工作由
+// FlushIndex / SyncAll 补完。
 func Ingest(ctx context.Context, st Store, c Compiler, src Source, opts ...IngestOption) (Result, error) {
 	var res Result
 	if err := ctx.Err(); err != nil {
@@ -204,6 +209,12 @@ func ingestPage(ctx context.Context, st Store, draft *Page, sourceID string, now
 
 		next, changed := mergeDraft(cur, draft, sourceID, now().UTC())
 		if !changed {
+			// 内容未变不写库，但该页此前可能索引同步失败（IndexedStore 记为待
+			// 同步）：先把索引补齐再报成功，否则重试变成「幂等吞错」——页面
+			// 在库中可读、检索侧永久缺失（rag#262）。
+			if err := reconcileIndex(ctx, st, draft.Slug); err != nil {
+				return actionUnchanged, err
+			}
 			return actionUnchanged, nil
 		}
 		if created {
@@ -223,6 +234,17 @@ func ingestPage(ctx context.Context, st Store, draft *Page, sourceID string, now
 		return actionUpdated, nil
 	}
 	return actionUnchanged, errors.Wrapf(ErrVersionConflict, "slug %q 重试 %d 次后仍冲突", draft.Slug, ingestPutAttempts)
+}
+
+// reconcileIndex 让带「索引待补」标记的 Store（*IndexedStore）把该页的索引
+// 补偿工作补完（rag#262）。非 *IndexedStore 的 Store 无待补状态，直接返回
+// nil；索引仍失败时错误上抛，重放 Ingest 不会假成功。
+func reconcileIndex(ctx context.Context, st Store, slug string) error {
+	r, ok := st.(indexReconciler)
+	if !ok {
+		return nil
+	}
+	return r.reconcileSlug(ctx, slug)
 }
 
 // mergeDraft 把草稿合并到既有页（cur 为 nil 表示新建）。返回 changed=false
